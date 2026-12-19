@@ -27,6 +27,8 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x86_64
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
           - os: macos-latest
             name: macos-arm64
     steps:
@@ -129,6 +131,8 @@ jobs:
             **Linux** — on Debian/Ubuntu, `sudo apt install ./scire_*.deb`.
             Otherwise extract the tarball and run `./install.sh` (or
             `sudo ./install.sh --system`). On Arch, `scire` is in the AUR.
+            The `arm64`/`aarch64` builds are for Asahi Linux and other
+            64-bit ARM machines.
 
             **macOS** — open the `.dmg` and drag Scirè into Applications. The
             app is ad-hoc signed and not notarised, so the first launch needs
