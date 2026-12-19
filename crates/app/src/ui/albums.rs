@@ -1176,7 +1176,7 @@ impl AlbumsView {
         let glow = settings.selection_glow_vi;
         let accent = if settings.selection_glow_album_color {
             art.as_ref().and_then(|p| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p)
+                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p, cx)
             })
         } else {
             None
@@ -1597,6 +1597,7 @@ impl AlbumsView {
                     &mut self.glow_accents.borrow_mut(),
                     &format!("lidarr-{album_id}"),
                     path,
+                    cx,
                 )
             })
             .unwrap_or(cx.theme().primary);
@@ -1843,7 +1844,7 @@ impl AlbumsView {
         let hover_glow = self.session.read(cx).settings.selection_glow_hover;
         let accent = if self.session.read(cx).settings.selection_glow_album_color {
             art.as_ref().and_then(|p| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p)
+                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p, cx)
             })
         } else {
             None

@@ -925,17 +925,48 @@ impl Visualizer {
     pub fn render(&self, accent: Hsla) -> gpui::AnyElement {
         use gpui::{IntoElement as _, Styled as _};
 
-        // The paint callback runs after this borrow ends, so hand it owned
-        // copies of everything it needs.
-        let bands = self.bands.clone();
-        let history: Vec<Vec<f32>> = self.history.iter().cloned().collect();
+        // Only clone data required by the active (and optional fading) scene.
+        let scene = self.scene;
+        let outgoing_scene = self.fading;
+        let uses = |s: Scene| scene == s || outgoing_scene == Some(s);
+
+        let bands = if uses(Scene::Tunnel)
+            || uses(Scene::Sphere)
+            || uses(Scene::Retro)
+            || uses(Scene::Orb)
+            || uses(Scene::Bloom)
+            || uses(Scene::Warp)
+        {
+            self.bands.clone()
+        } else {
+            Vec::new()
+        };
+        let history: Vec<Vec<f32>> = if uses(Scene::Terrain) {
+            self.history.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let shapes = if uses(Scene::Retro) {
+            self.shapes.clone()
+        } else {
+            Vec::new()
+        };
+        let orb = uses(Scene::Orb).then(|| self.orb.clone());
+        let scope: Vec<Vec<f32>> = if uses(Scene::Scope) {
+            self.scope.iter().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let stars = if uses(Scene::Warp) {
+            self.stars.clone()
+        } else {
+            Vec::new()
+        };
+
         let spin = self.spin;
         let energy = self.energy();
-        let scene = self.scene;
         let flash = self.flash;
         let bass = self.bass();
-        let shapes = self.shapes.clone();
-        let orb = self.orb.clone();
         // Treble drives the noise the way bass drives the size, so the orb
         // spikes on hats and swells on kicks.
         let treble = {
@@ -945,13 +976,11 @@ impl Visualizer {
         // Incoming scene rises fast, outgoing one falls over the whole fade:
         // the switch is meant to land on the beat, not to dissolve through it.
         let t = 1. - self.fade_left / FADE;
-        let outgoing = self.fading.map(|s| (s, 1. - t));
+        let outgoing = outgoing_scene.map(|s| (s, 1. - t));
         let incoming = (t * 2.5).min(1.);
         // How far the audio is allowed to deform each scene.
         let power = self.tuning.intensity.clamp(0.1, 3.);
         let tunnel_z = self.tunnel_z;
-        let scope: Vec<Vec<f32>> = self.scope.iter().cloned().collect();
-        let stars = self.stars.clone();
         let warp_speed = self.warp_speed;
         // The Scope draws the waveform itself, which never went through the
         // band gain, so it has to apply the sensitivity knob on its own.
@@ -971,9 +1000,13 @@ impl Visualizer {
                     Scene::Retro => paint_retro(
                         bounds, &bands, &shapes, flash, bass, power, accent, alpha, window,
                     ),
-                    Scene::Orb => paint_orb(
-                        bounds, &orb, spin, bass, treble, power, accent, alpha, window,
-                    ),
+                    Scene::Orb => {
+                        if let Some(orb) = orb.as_deref() {
+                            paint_orb(
+                                bounds, orb, spin, bass, treble, power, accent, alpha, window,
+                            )
+                        }
+                    }
                     Scene::Scope => paint_scope(
                         bounds, &scope, spin, gain, bass, flash, power, accent, alpha, window,
                     ),
@@ -1044,6 +1077,82 @@ fn depth_color(accent: Hsla, depth: f32, alpha: f32) -> Hsla {
         l: (accent.l * (1. - 0.55 * t) + 0.05).clamp(0., 1.),
         a: alpha.clamp(0., 1.),
     }
+}
+
+/// Constant interior ST coordinate so `fs_path_rasterization` takes the fast solid branch.
+const SOLID_ST: (Point<f32>, Point<f32>, Point<f32>) = (
+    Point { x: 0., y: 1. },
+    Point { x: 0., y: 1. },
+    Point { x: 0., y: 1. },
+);
+
+/// Push a quad (two triangles) directly into a `gpui::Path`, bypassing Lyon tessellation.
+fn push_quad(
+    path: &mut gpui::Path<Pixels>,
+    a: Point<Pixels>,
+    b: Point<Pixels>,
+    c: Point<Pixels>,
+    d: Point<Pixels>,
+) {
+    path.push_triangle((a, b, c), SOLID_ST);
+    path.push_triangle((a, c, d), SOLID_ST);
+}
+
+/// Push a single thick line segment quad directly into a `gpui::Path`.
+/// Returns `true` if the segment was non-degenerate and triangles were pushed.
+fn push_stroke_segment(
+    path: &mut gpui::Path<Pixels>,
+    a: Point<Pixels>,
+    b: Point<Pixels>,
+    half_w: f32,
+) -> bool {
+    let dx = f32::from(b.x) - f32::from(a.x);
+    let dy = f32::from(b.y) - f32::from(a.y);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-3 {
+        return false;
+    }
+    let nx = -dy / len * half_w;
+    let ny = dx / len * half_w;
+    let p0 = point(px(f32::from(a.x) + nx), px(f32::from(a.y) + ny));
+    let p1 = point(px(f32::from(b.x) + nx), px(f32::from(b.y) + ny));
+    let p2 = point(px(f32::from(b.x) - nx), px(f32::from(b.y) - ny));
+    let p3 = point(px(f32::from(a.x) - nx), px(f32::from(a.y) - ny));
+    push_quad(path, p0, p1, p2, p3);
+    true
+}
+
+/// Build a convex filled polygon as a triangle fan without Lyon tessellation.
+fn build_convex_fill(pts: &[Point<Pixels>]) -> Option<gpui::Path<Pixels>> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut path = gpui::Path::new(pts[0]);
+    for i in 1..pts.len() - 1 {
+        path.push_triangle((pts[0], pts[i], pts[i + 1]), SOLID_ST);
+    }
+    Some(path)
+}
+
+/// Build a stroked polyline directly from segment quads without Lyon tessellation.
+fn build_polyline_stroke(
+    pts: &[Point<Pixels>],
+    width: f32,
+    closed: bool,
+) -> Option<gpui::Path<Pixels>> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let half_w = width * 0.5;
+    let mut path = gpui::Path::new(pts[0]);
+    let mut any = false;
+    for pair in pts.windows(2) {
+        any |= push_stroke_segment(&mut path, pair[0], pair[1], half_w);
+    }
+    if closed && pts.len() > 2 {
+        any |= push_stroke_segment(&mut path, pts[pts.len() - 1], pts[0], half_w);
+    }
+    any.then_some(path)
 }
 
 /// Terrain camera constants, shared with the geometry test below.
@@ -1130,26 +1239,20 @@ fn paint_terrain(
 
         // Body: dark and opaque, so it hides the rows behind it and leaves the
         // lit ridge on top as the thing you actually read.
-        let mut body = PathBuilder::fill();
-        body.move_to(floor_l);
-        for pt in &ridge {
-            body.line_to(*pt);
-        }
-        body.line_to(floor_r);
-        body.close();
-        if let Ok(path) = body.build() {
+        if ridge.len() >= 2 {
+            let mut body = gpui::Path::new(ridge[0]);
+            for pair in ridge.windows(2) {
+                let bl = point(pair[0].x, floor_l.y);
+                let br = point(pair[1].x, floor_r.y);
+                push_quad(&mut body, pair[0], pair[1], br, bl);
+            }
             let mut c = depth_color(accent, depth, alpha);
             c.l *= 0.14;
             c.s *= 0.6;
-            window.paint_path(path, c);
+            window.paint_path(body, c);
         }
 
-        let mut line = PathBuilder::stroke(px(1.8 - 0.9 * depth));
-        line.move_to(ridge[0]);
-        for pt in &ridge[1..] {
-            line.line_to(*pt);
-        }
-        if let Ok(path) = line.build() {
+        if let Some(path) = build_polyline_stroke(&ridge, 1.8 - 0.9 * depth, false) {
             window.paint_path(
                 path,
                 depth_color(accent, depth, (0.95 - 0.6 * depth) * alpha),
@@ -1194,8 +1297,7 @@ fn paint_tunnel(
         // read as a stray diagonal streak rather than as a ridge in the tube.
         let twist = spin * 0.42 + z * 0.09;
 
-        let mut pb = PathBuilder::stroke(px(3.2 - 2.3 * depth));
-        let mut first = None;
+        let mut pts = Vec::with_capacity(SEGMENTS);
         for seg in 0..SEGMENTS {
             let a = seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
             // Mirror the spectrum across the ring so the shape is symmetric
@@ -1221,23 +1323,9 @@ fn paint_tunnel(
             ) else {
                 continue;
             };
-            match first {
-                None => {
-                    pb.move_to(pt);
-                    first = Some(pt);
-                }
-                Some(_) => pb.line_to(pt),
-            }
+            pts.push(pt);
         }
-        if first.is_none() {
-            continue;
-        }
-        // Closing the subpath makes lyon join the last segment to the first.
-        // Repeating the start point instead leaves a zero-length segment whose
-        // miter shoots off outward — with every ring seamed at the same angle,
-        // those spurs line up into a stray radial streak.
-        pb.close();
-        if let Ok(path) = pb.build() {
+        if let Some(path) = build_polyline_stroke(&pts, 3.2 - 2.3 * depth, true) {
             // Steep falloff: the far rings crowd into a few pixels around the
             // vanishing point, and at a flat alpha they pile up into a moiré
             // knot instead of reading as distance.
@@ -1493,13 +1581,7 @@ fn paint_retro(
             let fog = ((face_z - SHAPE_NEAR) / (SHAPE_FAR - SHAPE_NEAR)).clamp(0., 1.);
             let lit = 0.12 + 0.42 * diffuse + 0.2 * level + 0.12 * flash;
 
-            let mut fill_path = PathBuilder::fill();
-            fill_path.move_to(pts[0]);
-            for pt in &pts[1..] {
-                fill_path.line_to(*pt);
-            }
-            fill_path.close();
-            if let Ok(path) = fill_path.build() {
+            if let Some(path) = build_convex_fill(&pts) {
                 window.paint_path(
                     path,
                     Hsla {
@@ -1561,20 +1643,16 @@ fn paint_orb(
         })
         .collect();
 
-    let mut pb = PathBuilder::stroke(px(1.15));
+    let mut path: Option<gpui::Path<Pixels>> = None;
     let mut any = false;
     for (a, b) in &orb.edges {
         let (Some(pa), Some(pb_)) = (screen[*a as usize], screen[*b as usize]) else {
             continue;
         };
-        pb.move_to(pa);
-        pb.line_to(pb_);
-        any = true;
+        let p = path.get_or_insert_with(|| gpui::Path::new(pa));
+        any |= push_stroke_segment(p, pa, pb_, 1.15 * 0.5);
     }
-    if !any {
-        return;
-    }
-    if let Ok(path) = pb.build() {
+    if any && let Some(path) = path {
         window.paint_path(
             path,
             Hsla {
@@ -1835,6 +1913,23 @@ fn paint_bloom(
     let cy = f32::from(bounds.origin.y) + h / 2.;
     let outer = w.min(h) * 0.46;
 
+    // Hub painted before all paths so spokes, petals, and rim stay inside a single path batch.
+    let hub = outer * (0.13 + 0.10 * bass);
+    window.paint_quad(
+        fill(
+            Bounds {
+                origin: point(px(cx - hub), px(cy - hub)),
+                size: gpui::size(px(hub * 2.), px(hub * 2.)),
+            },
+            Hsla {
+                l: (accent.l + 0.15 + 0.2 * flash).min(0.95),
+                a: (0.30 + 0.35 * flash) * alpha,
+                ..accent
+            },
+        )
+        .corner_radii(px(hub)),
+    );
+
     // Spokes on the beat: a thin star along the sector boundaries, gone within
     // a few frames. The only part of the scene that moves on the kick rather
     // than with the spectrum. Aligned to the outer layer, whose petals they
@@ -1961,27 +2056,8 @@ fn paint_bloom(
         }
     }
 
-    // Hub: the petals all start well off the centre (they have to, or the
-    // layers pile into a blob), which leaves a hole exactly where the eye goes
-    // first. A disc on the low end and a ring at the petals' inner radius close
-    // it and tie the three symmetries to a common centre.
+    // Innermost layer's inner radius — where its petals spring from.
     {
-        let hub = outer * (0.13 + 0.10 * bass);
-        window.paint_quad(
-            fill(
-                Bounds {
-                    origin: point(px(cx - hub), px(cy - hub)),
-                    size: gpui::size(px(hub * 2.), px(hub * 2.)),
-                },
-                Hsla {
-                    l: (accent.l + 0.15 + 0.2 * flash).min(0.95),
-                    a: (0.30 + 0.35 * flash) * alpha,
-                    ..accent
-                },
-            )
-            .corner_radii(px(hub)),
-        );
-        // Innermost layer's inner radius — where its petals spring from.
         let inner_scale = 1. - 0.3 * ((BLOOM_LAYERS - 1) as f32 / BLOOM_LAYERS as f32);
         let rim = outer * inner_scale * (0.34 + 0.1 * bass);
         let mut pb = PathBuilder::stroke(px(1.2));
@@ -2066,10 +2142,8 @@ fn paint_warp(
         let near_fade = ((star.z - STAR_NEAR) / WARP_NEAR_FADE).clamp(0., 1.);
         let level = bands.get(star.band).copied().unwrap_or(0.);
         let width = (0.9 + 2.6 * (1. - depth) + 1.6 * level).min(4.5);
-        let mut pb = PathBuilder::stroke(px(width));
-        pb.move_to(b);
-        pb.line_to(a);
-        if let Ok(path) = pb.build() {
+        let mut path = gpui::Path::new(b);
+        if push_stroke_segment(&mut path, b, a, width * 0.5) {
             window.paint_path(
                 path,
                 Hsla {

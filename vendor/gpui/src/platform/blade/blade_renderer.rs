@@ -340,7 +340,31 @@ pub struct BladeRenderer {
     path_intermediate_texture_view: gpu::TextureView,
     path_intermediate_msaa_texture: Option<gpu::Texture>,
     path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
+    path_textures_initialized: bool,
+    path_vertices: Vec<PathRasterizationVertex>,
+    perf_stats: PerfStats,
     rendering_parameters: RenderingParameters,
+}
+
+#[derive(Default)]
+struct PerfStats {
+    window_start: Option<std::time::Instant>,
+    frames: u32,
+    acquire_us: u64,
+    encode_us: u64,
+    submit_us: u64,
+    wait_us: u64,
+    quads: usize,
+    shadows: usize,
+    paths: usize,
+    path_batches: usize,
+    poly_sprites: usize,
+    mono_sprites: usize,
+}
+
+fn perf_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SCIRE_PERF_LOG").is_some())
 }
 
 impl BladeRenderer {
@@ -426,6 +450,9 @@ impl BladeRenderer {
             path_intermediate_texture_view,
             path_intermediate_msaa_texture,
             path_intermediate_msaa_texture_view,
+            path_textures_initialized: false,
+            path_vertices: Vec::new(),
+            perf_stats: PerfStats::default(),
             rendering_parameters,
         })
     }
@@ -508,6 +535,7 @@ impl BladeRenderer {
                 .unzip();
             self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
             self.path_intermediate_msaa_texture_view = path_intermediate_msaa_texture_view;
+            self.path_textures_initialized = false;
         }
     }
 
@@ -567,10 +595,13 @@ impl BladeRenderer {
         width: f32,
         height: f32,
     ) {
-        self.command_encoder
-            .init_texture(self.path_intermediate_texture);
-        if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
-            self.command_encoder.init_texture(msaa_texture);
+        if !self.path_textures_initialized {
+            self.command_encoder
+                .init_texture(self.path_intermediate_texture);
+            if let Some(msaa_texture) = self.path_intermediate_msaa_texture {
+                self.command_encoder.init_texture(msaa_texture);
+            }
+            self.path_textures_initialized = true;
         }
 
         let target = if let Some(msaa_view) = self.path_intermediate_msaa_texture_view {
@@ -600,16 +631,18 @@ impl BladeRenderer {
             };
             let mut encoder = pass.with(&self.pipelines.path_rasterization);
 
-            let mut vertices = Vec::new();
+            self.path_vertices.clear();
             for path in paths {
-                vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
-                    xy_position: v.xy_position,
-                    st_position: v.st_position,
-                    color: path.color,
-                    bounds: path.clipped_bounds(),
-                }));
+                self.path_vertices
+                    .extend(path.vertices.iter().map(|v| PathRasterizationVertex {
+                        xy_position: v.xy_position,
+                        st_position: v.st_position,
+                        color: path.color,
+                        bounds: path.clipped_bounds(),
+                    }));
             }
-            let vertex_buf = unsafe { self.instance_belt.alloc_typed(&vertices, &self.gpu) };
+            let vertex_buf =
+                unsafe { self.instance_belt.alloc_typed(&self.path_vertices, &self.gpu) };
             encoder.bind(
                 0,
                 &ShaderPathRasterizationData {
@@ -617,7 +650,7 @@ impl BladeRenderer {
                     b_path_vertices: vertex_buf,
                 },
             );
-            encoder.draw(0, vertices.len() as u32, 0, 1);
+            encoder.draw(0, self.path_vertices.len() as u32, 0, 1);
         }
     }
 
@@ -641,6 +674,9 @@ impl BladeRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        let log_perf = perf_log_enabled();
+        let t_start = log_perf.then(std::time::Instant::now);
+
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
 
@@ -648,6 +684,7 @@ impl BladeRenderer {
             profiling::scope!("acquire frame");
             self.surface.acquire_frame()
         };
+        let t_acquired = log_perf.then(std::time::Instant::now);
         self.command_encoder.init_texture(frame.texture());
 
         let globals = GlobalParams {
@@ -674,10 +711,16 @@ impl BladeRenderer {
             },
         );
 
+        let (mut quads_n, mut shadows_n, mut paths_n, mut path_batches_n, mut poly_n, mut mono_n) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+
         profiling::scope!("render pass");
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Quads(quads) => {
+                    if log_perf {
+                        quads_n += quads.len();
+                    }
                     let instance_buf = unsafe { self.instance_belt.alloc_typed(quads, &self.gpu) };
                     let mut encoder = pass.with(&self.pipelines.quads);
                     encoder.bind(
@@ -690,6 +733,9 @@ impl BladeRenderer {
                     encoder.draw(0, 4, 0, quads.len() as u32);
                 }
                 PrimitiveBatch::Shadows(shadows) => {
+                    if log_perf {
+                        shadows_n += shadows.len();
+                    }
                     let instance_buf =
                         unsafe { self.instance_belt.alloc_typed(shadows, &self.gpu) };
                     let mut encoder = pass.with(&self.pipelines.shadows);
@@ -706,6 +752,10 @@ impl BladeRenderer {
                     let Some(first_path) = paths.first() else {
                         continue;
                     };
+                    if log_perf {
+                        paths_n += paths.len();
+                        path_batches_n += 1;
+                    }
                     drop(pass);
                     self.draw_paths_to_intermediate(
                         paths,
@@ -775,6 +825,9 @@ impl BladeRenderer {
                     texture_id,
                     sprites,
                 } => {
+                    if log_perf {
+                        mono_n += sprites.len();
+                    }
                     let tex_info = self.atlas.get_texture_info(texture_id);
                     let instance_buf =
                         unsafe { self.instance_belt.alloc_typed(sprites, &self.gpu) };
@@ -798,6 +851,9 @@ impl BladeRenderer {
                     texture_id,
                     sprites,
                 } => {
+                    if log_perf {
+                        poly_n += sprites.len();
+                    }
                     let tex_info = self.atlas.get_texture_info(texture_id);
                     let instance_buf =
                         unsafe { self.instance_belt.alloc_typed(sprites, &self.gpu) };
@@ -905,9 +961,11 @@ impl BladeRenderer {
             }
         }
         drop(pass);
+        let t_encoded = log_perf.then(std::time::Instant::now);
 
         self.command_encoder.present(frame);
         let sync_point = self.gpu.submit(&mut self.command_encoder);
+        let t_submitted = log_perf.then(std::time::Instant::now);
 
         profiling::scope!("finish");
         self.instance_belt.flush(&sync_point);
@@ -915,6 +973,47 @@ impl BladeRenderer {
 
         self.wait_for_gpu();
         self.last_sync_point = Some(sync_point);
+
+        if let (Some(t0), Some(t1), Some(t2), Some(t3)) =
+            (t_start, t_acquired, t_encoded, t_submitted)
+        {
+            let now = std::time::Instant::now();
+            let stats = &mut self.perf_stats;
+            let window_start = *stats.window_start.get_or_insert(now);
+            stats.frames += 1;
+            stats.acquire_us += (t1 - t0).as_micros() as u64;
+            stats.encode_us += (t2 - t1).as_micros() as u64;
+            stats.submit_us += (t3 - t2).as_micros() as u64;
+            stats.wait_us += (now - t3).as_micros() as u64;
+            stats.quads = quads_n;
+            stats.shadows = shadows_n;
+            stats.paths = paths_n;
+            stats.path_batches = path_batches_n;
+            stats.poly_sprites = poly_n;
+            stats.mono_sprites = mono_n;
+            let elapsed = now - window_start;
+            if elapsed >= std::time::Duration::from_secs(1) {
+                let n = stats.frames.max(1) as f64;
+                let fps = stats.frames as f64 / elapsed.as_secs_f64();
+                eprintln!(
+                    "[gpui-perf] {fps:.1} fps | acq={:.2}ms enc={:.2}ms sub={:.2}ms wait={:.2}ms | q={} sh={} p={}({}) poly={} mono={}",
+                    stats.acquire_us as f64 / 1000.0 / n,
+                    stats.encode_us as f64 / 1000.0 / n,
+                    stats.submit_us as f64 / 1000.0 / n,
+                    stats.wait_us as f64 / 1000.0 / n,
+                    stats.quads,
+                    stats.shadows,
+                    stats.paths,
+                    stats.path_batches,
+                    stats.poly_sprites,
+                    stats.mono_sprites,
+                );
+                *stats = PerfStats {
+                    window_start: Some(now),
+                    ..PerfStats::default()
+                };
+            }
+        }
     }
 }
 
@@ -1013,9 +1112,13 @@ impl RenderingParameters {
             .ok()
             .and_then(|v| v.parse().ok())
             .or_else(|| {
-                [4, 2, 1]
-                    .into_iter()
-                    .find(|&n| (context.gpu.capabilities().sample_count_mask & n) != 0)
+                if context.gpu.device_information().driver_name == "radv" {
+                    Some(1)
+                } else {
+                    [4, 2, 1]
+                        .into_iter()
+                        .find(|&n| (context.gpu.capabilities().sample_count_mask & n) != 0)
+                }
             })
             .unwrap_or(1);
         let gamma = env::var("ZED_FONTS_GAMMA")

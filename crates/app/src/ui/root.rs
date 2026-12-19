@@ -4343,6 +4343,8 @@ impl Render for RootView {
         let client_titlebar = self.session.read(cx).settings.client_titlebar;
         let minimal_titlebar = self.session.read(cx).settings.minimal_titlebar;
         let reduced_motion = self.session.read(cx).settings.reduced_motion;
+        let fullscreen_opaque =
+            show_fullscreen && self.fullscreen.read(cx).covers_window(reduced_motion);
         let show_nav_buttons = self.session.read(cx).settings.show_nav_buttons;
         // A bar with no track in it is a strip of disabled buttons; the content
         // above it gets the height instead. `RootView` observes the player, so
@@ -4545,167 +4547,171 @@ impl Render for RootView {
                     }
                 }
             }))
-            .when(client_titlebar, |this| {
+            .when(!fullscreen_opaque && client_titlebar, |this| {
                 this.child(crate::ui::title_bar(minimal_titlebar, cx))
             })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(render_sidebar_slot(
-                        sidebar_model,
-                        sidebar_t,
-                        move |action, window, cx| {
-                            this.update(cx, |root, cx| match action {
-                                SidebarAction::Select(section) => {
-                                    root.navigate_push(section, window, cx)
-                                }
-                                SidebarAction::OpenPlaylist(id) => {
-                                    root.open_playlist(id, window, cx)
-                                }
-                                SidebarAction::NewPlaylist => {
-                                    root.open_new_playlist(window, cx);
-                                }
-                                SidebarAction::ToggleLibrary(id) => {
-                                    root.session.update(cx, |s, cx| s.toggle_library(id, cx));
-                                }
-                                SidebarAction::AllLibraries => {
-                                    root.session.update(cx, |s, cx| s.select_all_libraries(cx));
-                                }
-                                SidebarAction::ToggleLibrarySection => {
-                                    root.libraries_collapsed = !root.libraries_collapsed;
-                                    let collapsed = root.libraries_collapsed;
-                                    root.session.update(cx, |session, _| {
-                                        session.settings.sidebar_libraries_collapsed = collapsed;
-                                        session.persist_settings();
-                                    });
-                                    cx.notify();
-                                }
-                                SidebarAction::RefreshLibrary => {
-                                    root.refresh_library(window, cx);
-                                }
-                                SidebarAction::ToggleSidebar => {
-                                    root.toggle_sidebar(window, cx);
-                                }
-                                SidebarAction::PlaylistMenu(open) => {
-                                    root.rail_playlists_open = open;
-                                    cx.notify();
-                                }
-                                SidebarAction::TogglePlaylistSection => {
-                                    root.playlists_collapsed = !root.playlists_collapsed;
-                                    let collapsed = root.playlists_collapsed;
-                                    root.session.update(cx, |session, _| {
-                                        session.settings.sidebar_playlists_collapsed = collapsed;
-                                        session.persist_settings();
-                                    });
-                                    cx.notify();
-                                }
-                            });
-                        },
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(
-                                // The nav row sits above the page rather than
-                                // floating over it: every content view draws
-                                // its own header in the top-left corner, so an
-                                // overlay would land on one.
-                                v_flex()
-                                    .size_full()
-                                    .when(show_nav_buttons, |this| {
-                                        this.child(self.render_nav_buttons(cx))
-                                    })
-                                    .child(div().flex_1().min_h_0().child(content)),
-                            )
-                            // Mode indicator + transient command feedback
-                            // (replaces the old inline search bar).
-                            .when(!palette_open && self.vi_enabled, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(14.))
-                                        .right(px(16.))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(self.render_mode_indicator(cx))
-                                        .when_some(self.vi_status.clone(), |this, msg| {
-                                            this.child(
-                                                div()
-                                                    .text_xs()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(cx.theme().muted)
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(msg),
-                                            )
-                                        }),
-                                )
-                            })
-                            // Floating style: the panel hovers over the page
-                            // like the bar it was opened from, clearing the
-                            // card below it by `float_panel_bottom`, and
-                            // travels in from the right edge rather than
-                            // pushing the content aside — nothing is reserved
-                            // for it, which is the point of the style.
-                            .when(queue_visible && floating_bar, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(float_margin()))
-                                        // The travel is in `right`, not a
-                                        // margin: `left` is auto here, so a
-                                        // margin moves nothing.
-                                        .right(px(float_margin() - 20. * (1. - queue_open)))
-                                        .bottom(px(float_panel_bottom(bar_open)))
-                                        .flex()
-                                        .opacity(queue_open)
-                                        .child(self.queue_panel.clone()),
-                                )
-                            }),
-                    )
-                    .when(queue_visible && !floating_bar, |this| {
-                        // `h_full()` on the wrapper, not only on the panel:
-                        // the row is an `h_flex`, which centres its children
-                        // rather than stretching them, so without a definite
-                        // height here the panel's own `h_full()` resolves
-                        // against nothing and its track list collapses.
-                        //
-                        // The slot grows with the travel rather than standing
-                        // at full width from the first frame: the page beside
-                        // it narrows as the panel arrives and widens as it
-                        // leaves, instead of jumping at the start of one and
-                        // the end of the other. Pinned to the slot's right
-                        // edge, the panel slides in from the window's edge;
-                        // clipped only in transit.
-                        this.child(
+            .when(!fullscreen_opaque, |el| {
+                el.child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(render_sidebar_slot(
+                            sidebar_model,
+                            sidebar_t,
+                            move |action, window, cx| {
+                                this.update(cx, |root, cx| match action {
+                                    SidebarAction::Select(section) => {
+                                        root.navigate_push(section, window, cx)
+                                    }
+                                    SidebarAction::OpenPlaylist(id) => {
+                                        root.open_playlist(id, window, cx)
+                                    }
+                                    SidebarAction::NewPlaylist => {
+                                        root.open_new_playlist(window, cx);
+                                    }
+                                    SidebarAction::ToggleLibrary(id) => {
+                                        root.session.update(cx, |s, cx| s.toggle_library(id, cx));
+                                    }
+                                    SidebarAction::AllLibraries => {
+                                        root.session.update(cx, |s, cx| s.select_all_libraries(cx));
+                                    }
+                                    SidebarAction::ToggleLibrarySection => {
+                                        root.libraries_collapsed = !root.libraries_collapsed;
+                                        let collapsed = root.libraries_collapsed;
+                                        root.session.update(cx, |session, _| {
+                                            session.settings.sidebar_libraries_collapsed =
+                                                collapsed;
+                                            session.persist_settings();
+                                        });
+                                        cx.notify();
+                                    }
+                                    SidebarAction::RefreshLibrary => {
+                                        root.refresh_library(window, cx);
+                                    }
+                                    SidebarAction::ToggleSidebar => {
+                                        root.toggle_sidebar(window, cx);
+                                    }
+                                    SidebarAction::PlaylistMenu(open) => {
+                                        root.rail_playlists_open = open;
+                                        cx.notify();
+                                    }
+                                    SidebarAction::TogglePlaylistSection => {
+                                        root.playlists_collapsed = !root.playlists_collapsed;
+                                        let collapsed = root.playlists_collapsed;
+                                        root.session.update(cx, |session, _| {
+                                            session.settings.sidebar_playlists_collapsed =
+                                                collapsed;
+                                            session.persist_settings();
+                                        });
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                            cx,
+                        ))
+                        .child(
                             div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
                                 .h_full()
-                                .flex()
-                                .flex_none()
-                                .justify_end()
-                                .when(queue_open < 1., |this| {
-                                    this.w(px(crate::ui::queue_panel::PANEL_W * queue_open))
-                                        .overflow_hidden()
-                                })
                                 .child(
-                                    div()
-                                        .h_full()
-                                        .flex()
-                                        .flex_none()
-                                        .opacity(queue_open)
-                                        .child(self.queue_panel.clone()),
-                                ),
+                                    // The nav row sits above the page rather than
+                                    // floating over it: every content view draws
+                                    // its own header in the top-left corner, so an
+                                    // overlay would land on one.
+                                    v_flex()
+                                        .size_full()
+                                        .when(show_nav_buttons, |this| {
+                                            this.child(self.render_nav_buttons(cx))
+                                        })
+                                        .child(div().flex_1().min_h_0().child(content)),
+                                )
+                                // Mode indicator + transient command feedback
+                                // (replaces the old inline search bar).
+                                .when(!palette_open && self.vi_enabled, |this| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(14.))
+                                            .right(px(16.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(self.render_mode_indicator(cx))
+                                            .when_some(self.vi_status.clone(), |this, msg| {
+                                                this.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .bg(cx.theme().muted)
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(msg),
+                                                )
+                                            }),
+                                    )
+                                })
+                                // Floating style: the panel hovers over the page
+                                // like the bar it was opened from, clearing the
+                                // card below it by `float_panel_bottom`, and
+                                // travels in from the right edge rather than
+                                // pushing the content aside — nothing is reserved
+                                // for it, which is the point of the style.
+                                .when(queue_visible && floating_bar, |this| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(float_margin()))
+                                            // The travel is in `right`, not a
+                                            // margin: `left` is auto here, so a
+                                            // margin moves nothing.
+                                            .right(px(float_margin() - 20. * (1. - queue_open)))
+                                            .bottom(px(float_panel_bottom(bar_open)))
+                                            .flex()
+                                            .opacity(queue_open)
+                                            .child(self.queue_panel.clone()),
+                                    )
+                                }),
                         )
-                    }),
-            )
-            .when(bar_visible && !floating_bar, |this| {
+                        .when(queue_visible && !floating_bar, |this| {
+                            // `h_full()` on the wrapper, not only on the panel:
+                            // the row is an `h_flex`, which centres its children
+                            // rather than stretching them, so without a definite
+                            // height here the panel's own `h_full()` resolves
+                            // against nothing and its track list collapses.
+                            //
+                            // The slot grows with the travel rather than standing
+                            // at full width from the first frame: the page beside
+                            // it narrows as the panel arrives and widens as it
+                            // leaves, instead of jumping at the start of one and
+                            // the end of the other. Pinned to the slot's right
+                            // edge, the panel slides in from the window's edge;
+                            // clipped only in transit.
+                            this.child(
+                                div()
+                                    .h_full()
+                                    .flex()
+                                    .flex_none()
+                                    .justify_end()
+                                    .when(queue_open < 1., |this| {
+                                        this.w(px(crate::ui::queue_panel::PANEL_W * queue_open))
+                                            .overflow_hidden()
+                                    })
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .flex()
+                                            .flex_none()
+                                            .opacity(queue_open)
+                                            .child(self.queue_panel.clone()),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            .when(!fullscreen_opaque && bar_visible && !floating_bar, |this| {
                 // The clip is what animates; the bar keeps its own height
                 // inside it, translated down by whatever the clip has given
                 // up, so it leaves through the bottom edge rather than being
@@ -4733,7 +4739,7 @@ impl Render for RootView {
             // `float_margin()`, the same card treatment as the fullscreen
             // overlay's panels. It leaves through the bottom edge on the same
             // `bar_open`/`bar_visible` the docked bar uses.
-            .when(bar_visible && floating_bar, |this| {
+            .when(!fullscreen_opaque && bar_visible && floating_bar, |this| {
                 this.child(
                     div()
                         .absolute()

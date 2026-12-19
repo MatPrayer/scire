@@ -487,18 +487,25 @@ impl Render for PlayerBar {
             _ => 0.,
         };
         // Keep the seek slider in sync with playback position.
-        if duration.is_some_and(|total| total > Duration::ZERO) {
+        if duration.is_some_and(|total| total > Duration::ZERO)
+            && (self.seek.read(cx).value().start() - seek_fraction).abs() > 1e-4
+        {
             self.seek
                 .update(cx, |s, cx| s.set_value(seek_fraction, window, cx));
         }
         // Keep the volume slider in sync (also reflects media-key / dB-input
         // changes), and refresh the dB input unless the user is editing it.
-        self.volume.update(cx, |s, cx| {
-            s.set_value(crate::ui::volume_position(volume), window, cx)
-        });
+        let vol_pos = crate::ui::volume_position(volume);
+        if (self.volume.read(cx).value().start() - vol_pos).abs() > 1e-4 {
+            self.volume
+                .update(cx, |s, cx| s.set_value(vol_pos, window, cx));
+        }
         if !self.vol_input_focused {
-            self.vol_input
-                .update(cx, |s, cx| s.set_value(db_string(volume), window, cx));
+            let db = db_string(volume);
+            if self.vol_input.read(cx).value().as_ref() != db {
+                self.vol_input
+                    .update(cx, |s, cx| s.set_value(db, window, cx));
+            }
         }
 
         let waveform_enabled = self.session.read(cx).settings.waveform_seekbar;
@@ -702,6 +709,7 @@ impl Render for PlayerBar {
                                     window.rem_size() * 0.875,
                                     gpui::FontWeight::MEDIUM,
                                     (!has_track).then(|| cx.theme().muted_foreground),
+                                    reduced_motion,
                                     window,
                                 ));
                                 match album_id {

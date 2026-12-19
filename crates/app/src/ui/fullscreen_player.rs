@@ -1603,6 +1603,11 @@ impl FullscreenPlayer {
     }
 
     /// Start the exit animation, then emit Close so the overlay unmounts.
+    /// True once the overlay has finished opening and completely covers the window.
+    pub fn covers_window(&self, reduced_motion: bool) -> bool {
+        self.closing_at.is_none() && self.opened_at.elapsed() >= overlay_spans(reduced_motion).0
+    }
+
     pub fn begin_close(&mut self, cx: &mut Context<Self>) {
         if self.closing_at.is_some() {
             return;
@@ -3095,7 +3100,7 @@ const BLOB_BREATH: f32 = 0.16;
 const BLOB_PERIOD: (f32, f32) = (26., 46.);
 /// Rows of the jittered grid the blobs are placed on; columns follow the
 /// window's aspect so the cells stay roughly square.
-const BLOB_ROWS: usize = 4;
+const BLOB_ROWS: usize = 3;
 /// The grid spills past the window on every side — a blob centred on the edge
 /// is what keeps the corners from falling back to the base colour.
 const BLOB_BLEED: f32 = 0.12;
@@ -3171,7 +3176,7 @@ fn blob_field(vw: f32, vh: f32, colors: &[gpui::Rgba]) -> Vec<Blob> {
     }
     let aspect = (vw / vh).clamp(0.4, 3.0);
     let rows = BLOB_ROWS;
-    let cols = ((rows as f32 * aspect).round() as usize).clamp(3, 8);
+    let cols = ((rows as f32 * aspect).round() as usize).clamp(2, 5);
     let short = vw.min(vh);
     let span = 1. + 2. * BLOB_BLEED;
     let (cw, ch) = (span / cols as f32, span / rows as f32);
@@ -3372,8 +3377,10 @@ impl Render for FullscreenPlayer {
             && total > Duration::ZERO
         {
             let fraction = (position.as_secs_f32() / total.as_secs_f32()).clamp(0., 1.);
-            self.seek
-                .update(cx, |s, cx| s.set_value(fraction, window, cx));
+            if (self.seek.read(cx).value().start() - fraction).abs() > 1e-4 {
+                self.seek
+                    .update(cx, |s, cx| s.set_value(fraction, window, cx));
+            }
         }
 
         let seek_fraction = match duration {
@@ -3390,8 +3397,10 @@ impl Render for FullscreenPlayer {
         // and a readout in amplitude would disagree with where the handle sits.
         let volume_level = crate::ui::volume_position(self.player.read(cx).volume);
         // Keep it in step with changes made elsewhere (player bar, media keys).
-        self.volume
-            .update(cx, |s, cx| s.set_value(volume_level, window, cx));
+        if (self.volume.read(cx).value().start() - volume_level).abs() > 1e-4 {
+            self.volume
+                .update(cx, |s, cx| s.set_value(volume_level, window, cx));
+        }
         let replay_gain = self.player.read(cx).replay_gain_active();
         let stream_info = if is_radio {
             crate::ui::radio_info_line(self.player.read(cx), &self.session.read(cx).settings)
@@ -4093,6 +4102,7 @@ impl Render for FullscreenPlayer {
                                     window.rem_size() * 1.875,
                                     gpui::FontWeight::SEMIBOLD,
                                     (!has_track).then(|| cx.theme().muted_foreground),
+                                    reduced_motion,
                                     window,
                                 ))
                                 .child(

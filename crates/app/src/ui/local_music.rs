@@ -368,7 +368,12 @@ impl LocalMusicView {
         let hover_glow = self.session.read(cx).settings.selection_glow_hover;
         let accent = if self.session.read(cx).settings.selection_glow_album_color {
             art.as_ref().and_then(|path| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, path)
+                crate::ui::album_glow_accent(
+                    &mut self.glow_accents.borrow_mut(),
+                    &album.id,
+                    path,
+                    cx,
+                )
             })
         } else {
             None
