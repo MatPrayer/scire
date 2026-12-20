@@ -1022,7 +1022,15 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
+            let mut perf_window_start: Option<Instant> = None;
+            let mut perf_dirty_frames: u32 = 0;
+            let mut perf_pres_frames: u32 = 0;
+            let mut perf_draw_us: u64 = 0;
+            let mut perf_pres_us: u64 = 0;
             move |request_frame_options| {
+                static PERF_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let log_perf = *PERF_LOG.get_or_init(|| std::env::var_os("SCIRE_PERF_LOG").is_some());
+
                 let next_frame_callbacks = next_frame_callbacks.take();
                 if !next_frame_callbacks.is_empty() {
                     handle
@@ -1045,16 +1053,72 @@ impl Window {
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
+                                let t0 = log_perf.then(Instant::now);
                                 let arena_clear_needed = window.draw(cx);
+                                let t1 = log_perf.then(Instant::now);
                                 window.present();
                                 // drop the arena elements after present to reduce latency
                                 arena_clear_needed.clear();
+                                if let (Some(t0), Some(t1)) = (t0, t1) {
+                                    let now = Instant::now();
+                                    perf_dirty_frames += 1;
+                                    perf_draw_us += (t1 - t0).as_micros() as u64;
+                                    perf_pres_us += (now - t1).as_micros() as u64;
+                                    let start = *perf_window_start.get_or_insert(now);
+                                    let elapsed = now - start;
+                                    if elapsed >= Duration::from_secs(1) {
+                                        let total = perf_dirty_frames + perf_pres_frames;
+                                        let fps = total as f64 / elapsed.as_secs_f64();
+                                        let dn = perf_dirty_frames.max(1) as f64;
+                                        let pn = total.max(1) as f64;
+                                        eprintln!(
+                                            "[gpui-win] {fps:.1} fps (dirty={} pres={}) | cpu_draw={:.2}ms present={:.2}ms",
+                                            perf_dirty_frames,
+                                            perf_pres_frames,
+                                            perf_draw_us as f64 / 1000.0 / dn,
+                                            perf_pres_us as f64 / 1000.0 / pn,
+                                        );
+                                        perf_window_start = Some(now);
+                                        perf_dirty_frames = 0;
+                                        perf_pres_frames = 0;
+                                        perf_draw_us = 0;
+                                        perf_pres_us = 0;
+                                    }
+                                }
                             })
                             .log_err();
                     })
                 } else if needs_present {
                     handle
-                        .update(&mut cx, |_, window, _| window.present())
+                        .update(&mut cx, |_, window, _| {
+                            let t0 = log_perf.then(Instant::now);
+                            window.present();
+                            if let Some(t0) = t0 {
+                                let now = Instant::now();
+                                perf_pres_frames += 1;
+                                perf_pres_us += (now - t0).as_micros() as u64;
+                                let start = *perf_window_start.get_or_insert(now);
+                                let elapsed = now - start;
+                                if elapsed >= Duration::from_secs(1) {
+                                    let total = perf_dirty_frames + perf_pres_frames;
+                                    let fps = total as f64 / elapsed.as_secs_f64();
+                                    let dn = perf_dirty_frames.max(1) as f64;
+                                    let pn = total.max(1) as f64;
+                                    eprintln!(
+                                        "[gpui-win] {fps:.1} fps (dirty={} pres={}) | cpu_draw={:.2}ms present={:.2}ms",
+                                        perf_dirty_frames,
+                                        perf_pres_frames,
+                                        perf_draw_us as f64 / 1000.0 / dn,
+                                        perf_pres_us as f64 / 1000.0 / pn,
+                                    );
+                                    perf_window_start = Some(now);
+                                    perf_dirty_frames = 0;
+                                    perf_pres_frames = 0;
+                                    perf_draw_us = 0;
+                                    perf_pres_us = 0;
+                                }
+                            }
+                        })
                         .log_err();
                 }
 
@@ -2814,6 +2878,9 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
+        if shadows.is_empty() || opacity <= 0.0 {
+            return;
+        }
         for shadow in shadows {
             let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius);
             self.next_frame.scene.insert_primitive(Shadow {
@@ -2842,6 +2909,9 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
+        if opacity <= 0.0 {
+            return;
+        }
         self.next_frame.scene.insert_primitive(Quad {
             order: 0,
             bounds: quad.bounds.scale(scale_factor),
@@ -2956,6 +3026,9 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        if element_opacity <= 0.0 {
+            return Ok(());
+        }
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
@@ -3073,9 +3146,16 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let element_opacity = self.element_opacity();
+        if element_opacity <= 0.0 {
+            return Ok(());
+        }
         let scale_factor = self.scale_factor();
 
         let bounds = bounds.scale(scale_factor);
+        let content_mask = self.content_mask().scale(scale_factor);
+        if bounds.intersect(&content_mask.bounds).is_empty() {
+            return Ok(());
+        }
         let params = RenderSvgParams {
             path,
             size: bounds.size.map(|pixels| {
@@ -3094,7 +3174,6 @@ impl Window {
         else {
             return Ok(());
         };
-        let content_mask = self.content_mask().scale(scale_factor);
         let svg_bounds = Bounds {
             origin: bounds.center()
                 - Point::new(
@@ -3136,8 +3215,16 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let opacity = self.element_opacity();
+        if opacity <= 0.0 {
+            return Ok(());
+        }
         let scale_factor = self.scale_factor();
         let bounds = bounds.scale(scale_factor);
+        let content_mask = self.content_mask().scale(scale_factor);
+        if bounds.intersect(&content_mask.bounds).is_empty() {
+            return Ok(());
+        }
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -3155,9 +3242,7 @@ impl Window {
                 )))
             })?
             .expect("Callback above only returns Some");
-        let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
-        let opacity = self.element_opacity();
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,

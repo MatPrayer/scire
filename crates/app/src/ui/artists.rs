@@ -432,7 +432,12 @@ impl ArtistsView {
         let hover_glow = self.session.read(cx).settings.selection_glow_hover;
         let accent = if self.session.read(cx).settings.selection_glow_album_color {
             art.as_ref().and_then(|p| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), id.as_ref(), p)
+                crate::ui::album_glow_accent(
+                    &mut self.glow_accents.borrow_mut(),
+                    id.as_ref(),
+                    p,
+                    cx,
+                )
             })
         } else {
             None
@@ -1636,7 +1641,7 @@ impl ArtistDetailView {
         let hover_glow = self.session.read(cx).settings.selection_glow_hover;
         let accent = if self.session.read(cx).settings.selection_glow_album_color {
             art.as_ref().and_then(|p| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p)
+                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p, cx)
             })
         } else {
             None

@@ -454,6 +454,13 @@ impl TextLayout {
             .unwrap();
 
         let line_height = element_state.line_height;
+        if bounds
+            .dilate(line_height)
+            .intersect(&window.content_mask().bounds)
+            .is_empty()
+        {
+            return;
+        }
         let mut line_origin = bounds.origin;
         let text_style = window.text_style();
         for line in &element_state.lines {

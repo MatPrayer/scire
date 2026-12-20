@@ -47,7 +47,7 @@ impl BladeAtlas {
             gpu: Arc::clone(gpu),
             upload_belt: BufferBelt::new(BufferBeltDescriptor {
                 memory: gpu::Memory::Upload,
-                min_chunk_size: 0x10000,
+                min_chunk_size: 0x400000,
                 alignment: 64, // Vulkan `optimalBufferCopyOffsetAlignment` on Intel XE
             }),
             storage: BladeAtlasStorage::default(),
@@ -149,12 +149,20 @@ impl BladeAtlasState {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> &mut BladeAtlasTexture {
-        const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
+        const DEFAULT_MONO_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
             height: DevicePixels(1024),
         };
+        const DEFAULT_POLY_ATLAS_SIZE: Size<DevicePixels> = Size {
+            width: DevicePixels(4096),
+            height: DevicePixels(4096),
+        };
 
-        let size = min_size.max(&DEFAULT_ATLAS_SIZE);
+        let default_size = match kind {
+            AtlasTextureKind::Monochrome => DEFAULT_MONO_ATLAS_SIZE,
+            AtlasTextureKind::Polychrome => DEFAULT_POLY_ATLAS_SIZE,
+        };
+        let size = min_size.max(&default_size);
         let format;
         let usage;
         match kind {
@@ -234,6 +242,9 @@ impl BladeAtlasState {
     fn flush(&mut self, encoder: &mut gpu::CommandEncoder) {
         self.flush_initializations(encoder);
 
+        if self.uploads.is_empty() {
+            return;
+        }
         let mut transfers = encoder.transfer("atlas");
         for upload in self.uploads.drain(..) {
             let texture = &self.storage[upload.id];

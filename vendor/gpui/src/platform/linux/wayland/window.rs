@@ -152,7 +152,7 @@ impl WaylandWindowState {
                     height: options.bounds.size.height.0 as u32,
                     depth: 1,
                 },
-                transparent: true,
+                transparent: false,
             };
             BladeRenderer::new(gpu_context, &raw_window, config)?
         };
@@ -193,7 +193,8 @@ impl WaylandWindowState {
     }
 
     pub fn is_transparent(&self) -> bool {
-        self.decorations == WindowDecorations::Client
+        (self.decorations == WindowDecorations::Client
+            && self.client_inset.is_some_and(|inset| inset > px(0.0)))
             || self.background_appearance != WindowBackgroundAppearance::Opaque
     }
 
@@ -686,6 +687,7 @@ impl WaylandWindowStatePtr {
             }
             let device_bounds = state.bounds.to_device_pixels(state.scale);
             state.renderer.update_drawable_size(device_bounds.size);
+            update_opaque_region(&state);
             (state.bounds.size, state.scale)
         };
 
@@ -1099,36 +1101,39 @@ impl PlatformWindow for WaylandWindow {
     }
 }
 
-fn update_window(mut state: RefMut<WaylandWindowState>) {
-    let opaque = !state.is_transparent();
-
-    state.renderer.update_transparency(!opaque);
-    let mut opaque_area = state.window_bounds.map(|v| v.0 as i32);
-    opaque_area.inset(state.inset().0 as i32);
-
-    let region = state
-        .globals
-        .compositor
-        .create_region(&state.globals.qh, ());
-    region.add(
-        opaque_area.origin.x,
-        opaque_area.origin.y,
-        opaque_area.size.width,
-        opaque_area.size.height,
-    );
-
-    // Note that rounded corners make this rectangle API hard to work with.
-    // As this is common when using CSD, let's just disable this API.
-    if state.background_appearance == WindowBackgroundAppearance::Opaque
-        && state.decorations == WindowDecorations::Server
-    {
+fn update_opaque_region(state: &WaylandWindowState) {
+    if !state.is_transparent() {
+        let mut opaque_area = state.bounds.map_origin(|_| px(0.0)).map(|v| v.0 as i32);
+        let inset = state.inset().0 as i32;
+        opaque_area.origin.x += inset;
+        opaque_area.origin.y += inset;
+        opaque_area.size.width = (opaque_area.size.width - inset * 2).max(0);
+        opaque_area.size.height = (opaque_area.size.height - inset * 2).max(0);
+        let region = state
+            .globals
+            .compositor
+            .create_region(&state.globals.qh, ());
+        region.add(
+            opaque_area.origin.x,
+            opaque_area.origin.y,
+            opaque_area.size.width,
+            opaque_area.size.height,
+        );
         // Promise the compositor that this region of the window surface
         // contains no transparent pixels. This allows the compositor to skip
         // updating whatever is behind the surface for better performance.
         state.surface.set_opaque_region(Some(&region));
+        region.destroy();
     } else {
         state.surface.set_opaque_region(None);
     }
+}
+
+fn update_window(mut state: RefMut<WaylandWindowState>) {
+    let opaque = !state.is_transparent();
+
+    state.renderer.update_transparency(!opaque);
+    update_opaque_region(&state);
 
     if let Some(ref blur_manager) = state.globals.blur_manager {
         if state.background_appearance == WindowBackgroundAppearance::Blurred {
@@ -1145,8 +1150,6 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
             }
         }
     }
-
-    region.destroy();
 }
 
 impl WindowDecorations {

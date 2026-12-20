@@ -225,7 +225,7 @@ impl RecentView {
         let hover_glow = self.session.read(cx).settings.selection_glow_hover;
         let accent = if self.session.read(cx).settings.selection_glow_album_color {
             row.art_key.as_ref().zip(art.as_ref()).and_then(|(key, p)| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), key, p)
+                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), key, p, cx)
             })
         } else {
             None

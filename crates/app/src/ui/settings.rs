@@ -476,6 +476,19 @@ fn compact_grid(weights: &[u16], body: f32, height: f32) -> Vec<GridColumn> {
         .collect()
 }
 
+/// Overdraw margin (px) above and below the settings scroll viewport so
+/// approaching sections are built before they enter view.
+const SECTION_VIRTUAL_OVERDRAW: f32 = 240.;
+
+/// Whether a section card at `(rel_top, height)` (relative to the scroll
+/// container's top) intersects the visible viewport `[scroll_y - overdraw,
+/// scroll_y + viewport_h + overdraw]`.
+fn section_in_viewport(rel_top: f32, height: f32, scroll_y: f32, viewport_h: f32) -> bool {
+    let vis_top = (scroll_y - SECTION_VIRTUAL_OVERDRAW).max(0.);
+    let vis_bottom = scroll_y + viewport_h + SECTION_VIRTUAL_OVERDRAW;
+    rel_top + height >= vis_top && rel_top <= vis_bottom
+}
+
 /// Which section a scroll position sits in.
 ///
 /// `tops` holds each section card's *unscrolled* layout top in document order,
@@ -946,6 +959,21 @@ pub struct SettingsView {
     /// fits. Until it has, the grid is laid out but not painted — an
     /// uncalibrated plan is exactly the frame that overflows.
     compact_checked: bool,
+    /// Cached `(rel_top, height)` per section card in document order for
+    /// skipping off-screen section builds while scrolling.
+    cached_section_rects: Vec<(f32, f32)>,
+    /// True when section heights must be re-measured with a full render.
+    heights_dirty: bool,
+    /// True after a full render completed; next render reads `bounds_for_item`.
+    heights_pending_capture: bool,
+    /// Layout parameters the cached heights belong to: `(card_width_bits, rem_bits, signed_in)`.
+    heights_layout_key: Option<(Option<u32>, u32, bool)>,
+    /// True during the current `render()` pass while off-screen sections are placeholders.
+    virtualizing: bool,
+    /// Section index currently being built while `virtualizing == true`.
+    current_build_section: usize,
+    /// Cursor into `vi_actions` while `virtualizing == true`.
+    vi_render_index: usize,
 }
 
 impl SettingsView {
@@ -957,14 +985,23 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&session, |this, _, cx| {
+            this.invalidate_heights();
+            cx.notify();
+        })
+        .detach();
         // A job started on an earlier visit keeps reporting into this page.
-        cx.observe(&jobs, |_, _, cx| cx.notify()).detach();
+        cx.observe(&jobs, |this, _, cx| {
+            this.invalidate_heights();
+            cx.notify();
+        })
+        .detach();
         // Gated: the player notifies on every position tick.
         cx.observe(&player, |this: &mut Self, player, cx| {
             let output = output_status(player.read(cx));
             if output != this.open_device {
                 this.open_device = output;
+                this.invalidate_heights();
                 cx.notify();
             }
         })
@@ -1028,8 +1065,11 @@ impl SettingsView {
         )
         .detach();
         // Connection status line; the state notifies only on change.
-        cx.observe(&crate::state::lidarr::lidarr(cx), |_, _, cx| cx.notify())
-            .detach();
+        cx.observe(&crate::state::lidarr::lidarr(cx), |this, _, cx| {
+            this.invalidate_heights();
+            cx.notify();
+        })
+        .detach();
         let scroll = ScrollHandle::new();
         let mut view = Self {
             session,
@@ -1068,6 +1108,13 @@ impl SettingsView {
             compact_viewport: (0., 0.),
             compact_plan: (0., 0.),
             compact_checked: false,
+            cached_section_rects: Vec::new(),
+            heights_dirty: true,
+            heights_pending_capture: false,
+            heights_layout_key: None,
+            virtualizing: false,
+            current_build_section: 0,
+            vi_render_index: 0,
         };
         view.count_online_caches(cx);
         view.maybe_check_forwarding(cx);
@@ -1075,9 +1122,18 @@ impl SettingsView {
         view
     }
 
+    /// Drop cached section geometry so the next render rebuilds and re-measures
+    /// every section card.
+    fn invalidate_heights(&mut self) {
+        self.heights_dirty = true;
+        self.heights_pending_capture = false;
+        self.cached_section_rects.clear();
+    }
+
     /// List the output devices off the UI thread.
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         self.devices = None;
+        self.invalidate_heights();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let devices = runtime::spawn_blocking_io(|| {
@@ -1090,6 +1146,7 @@ impl SettingsView {
             .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 this.devices = Some(devices);
+                this.invalidate_heights();
                 cx.notify();
             });
         })
@@ -1172,6 +1229,7 @@ impl SettingsView {
             }
         }
         self.persist(cx);
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1413,6 +1471,7 @@ impl SettingsView {
         // Like `apply_font_size`: the store on its own dirties nothing, so
         // every other view keeps the old metrics until something repaints it.
         crate::ui::set_ui_scale(scale, cx);
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1455,6 +1514,7 @@ impl SettingsView {
             session.persist_settings();
         });
         apply_font_size(font_size, cx);
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1540,6 +1600,7 @@ impl SettingsView {
             .flatten();
         crate::state::lidarr::lidarr(cx).update(cx, |state, cx| state.set_client(client, cx));
         self.persist(cx);
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1564,6 +1625,7 @@ impl SettingsView {
         if changed {
             self.persist(cx);
         }
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1588,6 +1650,7 @@ impl SettingsView {
             player.set_listenbrainz(enabled, (!token.is_empty()).then_some(token), cx)
         });
         self.persist(cx);
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1644,6 +1707,7 @@ impl SettingsView {
         self.dir_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.persist(cx);
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1654,6 +1718,7 @@ impl SettingsView {
             }
         });
         self.persist(cx);
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -1923,6 +1988,7 @@ impl SettingsView {
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.session.update(cx, |s, cx| s.logout(cx));
+        self.invalidate_heights();
         cx.notify();
     }
 
@@ -2016,6 +2082,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_heights();
         match which {
             SettingsSwitch::ClientTitlebar => self.set_client_titlebar(value, window, cx),
             SettingsSwitch::MinimalTitlebar => self.set_minimal_titlebar(value, cx),
@@ -2092,6 +2159,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_heights();
         match button {
             SettingsButton::Theme(p) => self.set_theme(p, window, cx),
             SettingsButton::FullscreenBg(m) => self.set_fullscreen_bg(m, cx),
@@ -2156,6 +2224,7 @@ impl SettingsView {
                         Forwarding::Failed
                     }
                 };
+                this.invalidate_heights();
                 cx.notify();
             });
         })
@@ -2180,6 +2249,7 @@ impl SettingsView {
                     this.album_info_cached = Some(album_info);
                     this.artist_info_cached = Some(artist_info);
                     this.lyrics_cached = Some(lyrics);
+                    this.invalidate_heights();
                     cx.notify();
                 });
             }
@@ -2214,12 +2284,14 @@ impl SettingsView {
     fn copy_version(&mut self, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(version_line()));
         self.version_copied = true;
+        self.invalidate_heights();
         cx.notify();
         self.copied_reset = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_FOR).await;
             let _ = this.update(cx, |this, cx| {
                 this.version_copied = false;
                 this.copied_reset = None;
+                this.invalidate_heights();
                 cx.notify();
             });
         }));
@@ -2234,8 +2306,15 @@ impl SettingsView {
         control: E,
         cx: &Context<Self>,
     ) -> gpui::AnyElement {
-        let index = self.vi_actions.len();
-        self.vi_actions.push(action);
+        let index = if self.virtualizing {
+            let i = self.vi_render_index;
+            self.vi_render_index += 1;
+            i
+        } else {
+            let i = self.vi_actions.len();
+            self.vi_actions.push(action);
+            i
+        };
         let focused = self.vi_cursor == Some(index);
         let frame = div()
             .id(("vi-setting", index))
@@ -2834,20 +2913,97 @@ impl SettingsView {
 
     /// `section`, with the card's own captions behind an info icon beside its
     /// title in the compact grid — see `subheading_with_notes`.
+    /// Whether a section must stay mounted even when scrolled out of view:
+    /// the vi cursor is inside it, or one of its text fields has focus.
+    fn section_pinned(
+        &self,
+        index: usize,
+        title: &'static str,
+        vi_section: Option<usize>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if vi_section == Some(index) {
+            return true;
+        }
+        match title {
+            "Library" => self.dir_input.read(cx).focus_handle(cx).is_focused(window),
+            "Connections" => {
+                self.lb_input.read(cx).focus_handle(cx).is_focused(window)
+                    || self
+                        .genius_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+            }
+            "Downloads" => {
+                self.lidarr_url_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    || self
+                        .lidarr_key_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+            }
+            _ => false,
+        }
+    }
+
+    /// Build a section card, or return a fixed-height placeholder when
+    /// virtualizing and the card lies outside the visible viewport.
+    #[allow(clippy::too_many_arguments)]
+    fn build_section_card(
+        &mut self,
+        index: usize,
+        title: &'static str,
+        visible_window: Option<(f32, f32)>,
+        vi_section: Option<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(&mut Self, &mut Context<Self>) -> gpui::AnyElement,
+    ) -> gpui::AnyElement {
+        if let Some((scroll_y, viewport_h)) = visible_window {
+            let (rel_top, height) = self.cached_section_rects[index];
+            if !section_in_viewport(rel_top, height, scroll_y, viewport_h)
+                && !self.section_pinned(index, title, vi_section, window, cx)
+            {
+                return div()
+                    .map(|c| match self.card_width {
+                        Some(w) => c.w(px(w)),
+                        None => c.w_full().max_w(px(SECTION_MAX_W)),
+                    })
+                    .h(px(height))
+                    .mx_auto()
+                    .flex_none()
+                    .into_any_element();
+            }
+            self.current_build_section = index;
+            self.vi_render_index = self.section_starts[index].0;
+        }
+        build(self, cx)
+    }
+
     fn section_with_notes(
         &mut self,
         title: &'static str,
         notes: &'static [&'static str],
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let index = self.section_starts.len();
+        let index = if self.virtualizing {
+            self.current_build_section
+        } else {
+            let index = self.section_starts.len();
+            self.section_starts.push((self.vi_actions.len(), title));
+            index
+        };
         debug_assert_eq!(
             self.section_titles.get(index).copied(),
             Some(title),
             "section {index} is {title}, but COMPACT_SECTIONS says otherwise — \
              the compact grid's weights are keyed by document order"
         );
-        self.section_starts.push((self.vi_actions.len(), title));
         // Compact mode's width is its column's, laid out by `compact_grid`;
         // either way it is a resolved number, see `section_width`. The
         // `w_full`/`max_w` form is only the first frame's fallback, before
@@ -3023,7 +3179,6 @@ impl Render for SettingsView {
             window.request_animation_frame();
         }
         self.card_width = section_width(body);
-        self.vi_actions.clear();
         let (
             theme,
             format,
@@ -3125,10 +3280,6 @@ impl Render for SettingsView {
         let precache_state = self.jobs.read(cx).precache.clone();
         let lyrics_provider = self.session.read(cx).settings.lyrics_provider;
         let prefer_synced_lyrics = self.session.read(cx).settings.prefer_synced_lyrics;
-
-        // Rebuilt from scratch each render: `section` re-registers every card
-        // it opens, in the order they are laid out.
-        self.section_starts.clear();
 
         // The grid is planned before a single card is built: each one is laid
         // out at its column's width, and `section` reads that as it goes.
@@ -3264,1198 +3415,1370 @@ impl Render for SettingsView {
         // group. Each caption is a const so the compact grid, which hides the
         // captions, can move the same text behind its heading's info icon.
 
+        let signed_in = account.is_some();
+        let layout_key = (
+            self.card_width.map(f32::to_bits),
+            f32::from(window.rem_size()).to_bits(),
+            signed_in,
+        );
+        if compact || self.heights_layout_key != Some(layout_key) {
+            self.invalidate_heights();
+            self.heights_layout_key = Some(layout_key);
+        }
+        if !compact && !self.heights_dirty && self.heights_pending_capture {
+            let viewport_top = f32::from(self.scroll.bounds().top());
+            let rects: Vec<(f32, f32)> = (0..present)
+                .map_while(|i| {
+                    self.scroll
+                        .bounds_for_item(i)
+                        .map(|b| (f32::from(b.top()) - viewport_top, f32::from(b.size.height)))
+                })
+                .collect();
+            if rects.len() == present && rects.iter().all(|(_, h)| *h > 0.) {
+                self.cached_section_rects = rects;
+                self.heights_pending_capture = false;
+            }
+        }
+        let viewport_h = f32::from(self.scroll.bounds().size.height);
+        let can_virtualize = !compact
+            && !self.heights_dirty
+            && !self.heights_pending_capture
+            && self.cached_section_rects.len() == present
+            && self.section_starts.len() == present
+            && viewport_h > 0.;
+        self.virtualizing = can_virtualize;
+        let visible_window =
+            can_virtualize.then(|| (-f32::from(self.scroll.offset().y), viewport_h));
+        let vi_section = self.vi_cursor.and_then(|cur| {
+            self.section_starts
+                .iter()
+                .rposition(|(first, _)| *first <= cur)
+        });
+        if !can_virtualize {
+            self.vi_actions.clear();
+            self.section_starts.clear();
+        }
+        self.maybe_check_forwarding(cx);
+
         // Window
-        const MINIMAL_TITLEBAR_NOTE: &str = "Minimal drops the app name and the separator \
+        let window_section = self.build_section_card(
+            0,
+            "Window",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const MINIMAL_TITLEBAR_NOTE: &str = "Minimal drops the app name and the separator \
              and paints the bar in the window background, leaving only the window controls.";
-        const NAV_BUTTONS_NOTE: &str = "Hiding the back / forward buttons keeps history \
+                const NAV_BUTTONS_NOTE: &str = "Hiding the back / forward buttons keeps history \
              navigation on the mouse's side buttons and the keyboard ([ / ] normally, h / l \
              in vi mode).";
-        let window_section =
-            self.section_with_notes("Window", &[MINIMAL_TITLEBAR_NOTE, NAV_BUTTONS_NOTE], cx);
-        let window_rows = [
-            self.switch_row(
-                SettingsSwitch::ClientTitlebar,
-                "client-titlebar",
-                client_titlebar,
-                false,
-                "Use in-app title bar",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::MinimalTitlebar,
-                "minimal-titlebar",
-                minimal_titlebar,
-                !client_titlebar,
-                "Minimal title bar",
-                Some("Only the window controls"),
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::ShowNavButtons,
-                "show-nav-buttons",
-                show_nav_buttons,
-                false,
-                "Back / forward buttons",
-                None,
-                cx,
-            ),
-        ];
-        let window_section = window_section
-            .child(setting_list(window_rows, cx))
-            .child(self.note_if(client_titlebar, MINIMAL_TITLEBAR_NOTE, cx))
-            .child(self.note(NAV_BUTTONS_NOTE, cx));
+                let window_section = this.section_with_notes(
+                    "Window",
+                    &[MINIMAL_TITLEBAR_NOTE, NAV_BUTTONS_NOTE],
+                    cx,
+                );
+                let window_rows = [
+                    this.switch_row(
+                        SettingsSwitch::ClientTitlebar,
+                        "client-titlebar",
+                        client_titlebar,
+                        false,
+                        "Use in-app title bar",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::MinimalTitlebar,
+                        "minimal-titlebar",
+                        minimal_titlebar,
+                        !client_titlebar,
+                        "Minimal title bar",
+                        Some("Only the window controls"),
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::ShowNavButtons,
+                        "show-nav-buttons",
+                        show_nav_buttons,
+                        false,
+                        "Back / forward buttons",
+                        None,
+                        cx,
+                    ),
+                ];
+                window_section
+                    .child(setting_list(window_rows, cx))
+                    .child(this.note_if(client_titlebar, MINIMAL_TITLEBAR_NOTE, cx))
+                    .child(this.note(NAV_BUTTONS_NOTE, cx))
+                    .into_any_element()
+            },
+        );
 
         // Appearance
-        const SCALE_NOTE: &str = "Font size sets the interface's text; UI scale sets the \
+        let appearance_section = self.build_section_card(
+            1,
+            "Appearance",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const SCALE_NOTE: &str = "Font size sets the interface's text; UI scale sets the \
              space around it: gutters, card padding, row and bar heights. They are separate \
              knobs, so text can grow without the layout loosening and the layout can loosen \
              without the text growing.";
-        const GLOW_NOTE: &str =
-            "Off is just a primary border; on adds a filled background and glow.";
-        let font_menu_view = cx.entity();
-        let scale_menu_view = cx.entity();
-        let appearance_section = self.section_with_notes("Appearance", &[SCALE_NOTE], cx);
-        let theme_row = self.choice_row(
-            "Theme",
-            None,
-            vec![
-                choice(
-                    SettingsButton::Theme(ThemePref::System),
-                    "System",
-                    theme == ThemePref::System,
-                ),
-                choice(
-                    SettingsButton::Theme(ThemePref::Light),
-                    "Light",
-                    theme == ThemePref::Light,
-                ),
-                choice(
-                    SettingsButton::Theme(ThemePref::Dark),
-                    "Dark",
-                    theme == ThemePref::Dark,
-                ),
-                choice(
-                    SettingsButton::Theme(ThemePref::Adaptive),
-                    "Adaptive (from cover)",
-                    theme == ThemePref::Adaptive,
-                ),
-                choice(
-                    SettingsButton::Theme(ThemePref::Custom),
-                    "Custom (theme.json)",
-                    theme == ThemePref::Custom,
-                ),
-            ],
-            cx,
-        );
-        let font_size_control = self.vi_control(
-            SettingsAction::FontSize,
-            Button::new("font-size")
-                .label(format!("{} px", font_size.value()))
-                .dropdown_caret(true)
-                .outline()
-                .small()
-                .w(px(112.))
-                .dropdown_menu(move |menu, _window, _cx| {
-                    font_size_options().into_iter().fold(
-                        menu.max_h(px(FONT_SIZE_MENU_MAX_H)).scrollable(true),
-                        |menu, value| {
-                            let view = font_menu_view.clone();
-                            let selected = value == font_size.value();
-                            menu.item(
-                                PopupMenuItem::new(format!("{value} px"))
-                                    .checked(selected)
-                                    .on_click(move |_, _, cx: &mut gpui::App| {
-                                        view.update(cx, |settings, cx| {
-                                            settings.set_font_size(UiFontSize::new(value), cx);
-                                        });
-                                    }),
+                const GLOW_NOTE: &str =
+                    "Off is just a primary border; on adds a filled background and glow.";
+                let font_menu_view = cx.entity();
+                let scale_menu_view = cx.entity();
+                let appearance_section = this.section_with_notes("Appearance", &[SCALE_NOTE], cx);
+                let theme_row = this.choice_row(
+                    "Theme",
+                    None,
+                    vec![
+                        choice(
+                            SettingsButton::Theme(ThemePref::System),
+                            "System",
+                            theme == ThemePref::System,
+                        ),
+                        choice(
+                            SettingsButton::Theme(ThemePref::Light),
+                            "Light",
+                            theme == ThemePref::Light,
+                        ),
+                        choice(
+                            SettingsButton::Theme(ThemePref::Dark),
+                            "Dark",
+                            theme == ThemePref::Dark,
+                        ),
+                        choice(
+                            SettingsButton::Theme(ThemePref::Adaptive),
+                            "Adaptive (from cover)",
+                            theme == ThemePref::Adaptive,
+                        ),
+                        choice(
+                            SettingsButton::Theme(ThemePref::Custom),
+                            "Custom (theme.json)",
+                            theme == ThemePref::Custom,
+                        ),
+                    ],
+                    cx,
+                );
+                let font_size_control = this.vi_control(
+                    SettingsAction::FontSize,
+                    Button::new("font-size")
+                        .label(format!("{} px", font_size.value()))
+                        .dropdown_caret(true)
+                        .outline()
+                        .small()
+                        .w(px(112.))
+                        .dropdown_menu(move |menu, _window, _cx| {
+                            font_size_options().into_iter().fold(
+                                menu.max_h(px(FONT_SIZE_MENU_MAX_H)).scrollable(true),
+                                |menu, value| {
+                                    let view = font_menu_view.clone();
+                                    let selected = value == font_size.value();
+                                    menu.item(
+                                        PopupMenuItem::new(format!("{value} px"))
+                                            .checked(selected)
+                                            .on_click(move |_, _, cx: &mut gpui::App| {
+                                                view.update(cx, |settings, cx| {
+                                                    settings
+                                                        .set_font_size(UiFontSize::new(value), cx);
+                                                });
+                                            }),
+                                    )
+                                },
                             )
-                        },
-                    )
-                }),
-            cx,
+                        }),
+                    cx,
+                );
+                let ui_scale_control = this.vi_control(
+                    SettingsAction::UiScale,
+                    Button::new("ui-scale")
+                        .label(ui_scale.label())
+                        .dropdown_caret(true)
+                        .outline()
+                        .small()
+                        .w(px(112.))
+                        .dropdown_menu(move |menu, _window, _cx| {
+                            UiScale::ALL.into_iter().fold(menu, |menu, scale| {
+                                let view = scale_menu_view.clone();
+                                menu.item(
+                                    PopupMenuItem::new(scale.label())
+                                        .checked(scale == ui_scale)
+                                        .on_click(move |_, _, cx: &mut gpui::App| {
+                                            view.update(cx, |settings, cx| {
+                                                settings.set_ui_scale(scale, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                        }),
+                    cx,
+                );
+                let appearance_rows = [
+                    theme_row,
+                    Some(setting_row("Font size", None, font_size_control, cx)),
+                    Some(setting_row("UI scale", None, ui_scale_control, cx)),
+                    this.switch_row(
+                        SettingsSwitch::ReducedMotion,
+                        "reduced-motion",
+                        reduced_motion,
+                        false,
+                        "Reduce motion",
+                        None,
+                        cx,
+                    ),
+                ];
+                let appearance_section = appearance_section
+                    .child(setting_list(appearance_rows, cx))
+                    .child(this.note(SCALE_NOTE, cx))
+                    .child(crate::ui::divider())
+                    .child(this.subheading_with_notes("Selection", &[GLOW_NOTE], cx));
+                let selection_rows = [
+                    this.switch_row(
+                        SettingsSwitch::SelectionGlowVi,
+                        "selection-glow-vi",
+                        selection_glow_vi,
+                        false,
+                        "Glow the vi cursor's card",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::SelectionGlowHover,
+                        "selection-glow-hover",
+                        selection_glow_hover,
+                        false,
+                        "Glow the hovered card",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::SelectionGlowAlbumColor,
+                        "selection-glow-album-color",
+                        selection_glow_album_color,
+                        !(selection_glow_vi || selection_glow_hover),
+                        "Colour the glow from the album's cover",
+                        None,
+                        cx,
+                    ),
+                ];
+                appearance_section
+                    .child(setting_list(selection_rows, cx))
+                    .child(this.note(GLOW_NOTE, cx))
+                    .into_any_element()
+            },
         );
-        let ui_scale_control = self.vi_control(
-            SettingsAction::UiScale,
-            Button::new("ui-scale")
-                .label(ui_scale.label())
-                .dropdown_caret(true)
-                .outline()
-                .small()
-                .w(px(112.))
-                .dropdown_menu(move |menu, _window, _cx| {
-                    UiScale::ALL.into_iter().fold(menu, |menu, scale| {
-                        let view = scale_menu_view.clone();
-                        menu.item(
-                            PopupMenuItem::new(scale.label())
-                                .checked(scale == ui_scale)
-                                .on_click(move |_, _, cx: &mut gpui::App| {
-                                    view.update(cx, |settings, cx| {
-                                        settings.set_ui_scale(scale, cx);
-                                    });
-                                }),
-                        )
-                    })
-                }),
-            cx,
-        );
-        let appearance_rows = [
-            theme_row,
-            Some(setting_row("Font size", None, font_size_control, cx)),
-            Some(setting_row("UI scale", None, ui_scale_control, cx)),
-            self.switch_row(
-                SettingsSwitch::ReducedMotion,
-                "reduced-motion",
-                reduced_motion,
-                false,
-                "Reduce motion",
-                None,
-                cx,
-            ),
-        ];
-        let appearance_section = appearance_section
-            .child(setting_list(appearance_rows, cx))
-            .child(self.note(SCALE_NOTE, cx))
-            .child(crate::ui::divider())
-            .child(self.subheading_with_notes("Selection", &[GLOW_NOTE], cx));
-        let selection_rows = [
-            self.switch_row(
-                SettingsSwitch::SelectionGlowVi,
-                "selection-glow-vi",
-                selection_glow_vi,
-                false,
-                "Glow the vi cursor's card",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::SelectionGlowHover,
-                "selection-glow-hover",
-                selection_glow_hover,
-                false,
-                "Glow the hovered card",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::SelectionGlowAlbumColor,
-                "selection-glow-album-color",
-                selection_glow_album_color,
-                !(selection_glow_vi || selection_glow_hover),
-                "Colour the glow from the album's cover",
-                None,
-                cx,
-            ),
-        ];
-        let appearance_section = appearance_section
-            .child(setting_list(selection_rows, cx))
-            .child(self.note(GLOW_NOTE, cx));
 
         // Album pages: the layout of the page itself and what it draws on it,
         // then — under the Adaptive theme only — where its colour comes from.
-        const LAYOUT_NOTE: &str = "Stacked puts the cover and details above the track \
+        let album_pages_section = self.build_section_card(
+            2,
+            "Album pages",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const LAYOUT_NOTE: &str = "Stacked puts the cover and details above the track \
              list. Side panel moves them into a tall panel on the right, with a much bigger \
              cover, on any landscape window wide enough for it. Anything narrower or squarer \
              stays stacked.";
-        const DATES_NOTE: &str = "Detailed dates spell the dates out: the time of day \
+                const DATES_NOTE: &str = "Detailed dates spell the dates out: the time of day \
              beside the Added date, and the full release date where the server publishes the \
              month and day instead of the year alone.";
-        const PAGE_TINT_NOTE: &str = "An album page takes its colour from the album you're \
+                const PAGE_TINT_NOTE: &str = "An album page takes its colour from the album you're \
              looking at. The sidebar, player and fullscreen keep the playing track's.";
-        let album_pages_section =
-            self.section_with_notes("Album pages", &[LAYOUT_NOTE, DATES_NOTE], cx);
-        let album_layout_row = self.choice_row(
-            "Layout",
-            None,
-            vec![
-                (
-                    SettingsButton::AlbumLayout(AlbumPageLayout::Stacked),
-                    "Stacked".into(),
-                    AlbumPageLayout::Stacked.label().into(),
-                    album_layout == AlbumPageLayout::Stacked,
-                ),
-                (
-                    SettingsButton::AlbumLayout(AlbumPageLayout::SidePanel),
-                    "Side panel".into(),
-                    AlbumPageLayout::SidePanel.label().into(),
-                    album_layout == AlbumPageLayout::SidePanel,
-                ),
-            ],
-            cx,
+                let album_pages_section =
+                    this.section_with_notes("Album pages", &[LAYOUT_NOTE, DATES_NOTE], cx);
+                let album_layout_row = this.choice_row(
+                    "Layout",
+                    None,
+                    vec![
+                        (
+                            SettingsButton::AlbumLayout(AlbumPageLayout::Stacked),
+                            "Stacked".into(),
+                            AlbumPageLayout::Stacked.label().into(),
+                            album_layout == AlbumPageLayout::Stacked,
+                        ),
+                        (
+                            SettingsButton::AlbumLayout(AlbumPageLayout::SidePanel),
+                            "Side panel".into(),
+                            AlbumPageLayout::SidePanel.label().into(),
+                            album_layout == AlbumPageLayout::SidePanel,
+                        ),
+                    ],
+                    cx,
+                );
+                let album_rows = [
+                    album_layout_row,
+                    this.switch_row(
+                        SettingsSwitch::AlbumPanelRight,
+                        "album-panel-right",
+                        album_panel_right,
+                        !album_layout.wants_side_panel(),
+                        "Cover panel on the right",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::HideAlbumStars,
+                        "hide-album-stars",
+                        hide_album_stars,
+                        false,
+                        "Hide star buttons",
+                        Some("Title, track rows and the rating; the context menu still stars"),
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::DetailedAlbumDates,
+                        "detailed-album-dates",
+                        detailed_album_dates,
+                        false,
+                        "Detailed dates",
+                        Some("Time of day and full release dates"),
+                        cx,
+                    ),
+                ];
+                let mut album_pages_section = album_pages_section
+                    .child(setting_list(album_rows, cx))
+                    .child(this.note(LAYOUT_NOTE, cx))
+                    .child(this.note(DATES_NOTE, cx));
+                if theme == ThemePref::Adaptive {
+                    album_pages_section = album_pages_section
+                        .child(crate::ui::divider())
+                        .child(this.subheading_with_notes("Colour", &[PAGE_TINT_NOTE], cx));
+                    let tint_rows = [
+                        this.switch_row(
+                            SettingsSwitch::AdaptiveFromPage,
+                            "adaptive-from-page",
+                            adaptive_from_page,
+                            false,
+                            "Tint from the album's own cover",
+                            None,
+                            cx,
+                        ),
+                        this.switch_row(
+                            SettingsSwitch::AdaptivePageGradient,
+                            "adaptive-page-gradient",
+                            adaptive_page_gradient,
+                            !adaptive_from_page,
+                            "Wash the album header in that colour",
+                            None,
+                            cx,
+                        ),
+                    ];
+                    album_pages_section = album_pages_section
+                        .child(setting_list(tint_rows, cx))
+                        .child(this.note(PAGE_TINT_NOTE, cx));
+                }
+                album_pages_section.into_any_element()
+            },
         );
-        let album_rows = [
-            album_layout_row,
-            self.switch_row(
-                SettingsSwitch::AlbumPanelRight,
-                "album-panel-right",
-                album_panel_right,
-                !album_layout.wants_side_panel(),
-                "Cover panel on the right",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::HideAlbumStars,
-                "hide-album-stars",
-                hide_album_stars,
-                false,
-                "Hide star buttons",
-                Some("Title, track rows and the rating; the context menu still stars"),
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::DetailedAlbumDates,
-                "detailed-album-dates",
-                detailed_album_dates,
-                false,
-                "Detailed dates",
-                Some("Time of day and full release dates"),
-                cx,
-            ),
-        ];
-        let mut album_pages_section = album_pages_section
-            .child(setting_list(album_rows, cx))
-            .child(self.note(LAYOUT_NOTE, cx))
-            .child(self.note(DATES_NOTE, cx));
-        if theme == ThemePref::Adaptive {
-            album_pages_section = album_pages_section
-                .child(crate::ui::divider())
-                .child(self.subheading_with_notes("Colour", &[PAGE_TINT_NOTE], cx));
-            let tint_rows = [
-                self.switch_row(
-                    SettingsSwitch::AdaptiveFromPage,
-                    "adaptive-from-page",
-                    adaptive_from_page,
-                    false,
-                    "Tint from the album's own cover",
-                    None,
-                    cx,
-                ),
-                self.switch_row(
-                    SettingsSwitch::AdaptivePageGradient,
-                    "adaptive-page-gradient",
-                    adaptive_page_gradient,
-                    !adaptive_from_page,
-                    "Wash the album header in that colour",
-                    None,
-                    cx,
-                ),
-            ];
-            album_pages_section = album_pages_section
-                .child(setting_list(tint_rows, cx))
-                .child(self.note(PAGE_TINT_NOTE, cx));
-        }
 
         // Fullscreen: the now-playing overlay.
-        const COVER_GROWTH_NOTE: &str = "Cover size is how far the cover grows on a big \
+        let fullscreen_section = self.build_section_card(
+            3,
+            "Fullscreen",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const COVER_GROWTH_NOTE: &str = "Cover size is how far the cover grows on a big \
              window. Fixed keeps it at the size a small window draws; the controls beside it \
              keep their room whichever you pick.";
-        let fullscreen_section = self.section_with_notes("Fullscreen", &[COVER_GROWTH_NOTE], cx);
-        let fullscreen_rows = [
-            self.choice_row(
-                "Background",
-                None,
-                vec![
-                    choice(
-                        SettingsButton::FullscreenBg(FullscreenBackground::Gradient),
-                        "Gradient",
-                        fullscreen_bg == FullscreenBackground::Gradient,
+                let fullscreen_section =
+                    this.section_with_notes("Fullscreen", &[COVER_GROWTH_NOTE], cx);
+                let fullscreen_rows = [
+                    this.choice_row(
+                        "Background",
+                        None,
+                        vec![
+                            choice(
+                                SettingsButton::FullscreenBg(FullscreenBackground::Gradient),
+                                "Gradient",
+                                fullscreen_bg == FullscreenBackground::Gradient,
+                            ),
+                            choice(
+                                SettingsButton::FullscreenBg(FullscreenBackground::Vibrant),
+                                "Vibrant",
+                                fullscreen_bg == FullscreenBackground::Vibrant,
+                            ),
+                            choice(
+                                SettingsButton::FullscreenBg(FullscreenBackground::BlurredArt),
+                                "Blurred art",
+                                fullscreen_bg == FullscreenBackground::BlurredArt,
+                            ),
+                            choice(
+                                SettingsButton::FullscreenBg(FullscreenBackground::Animated),
+                                "Animated",
+                                fullscreen_bg == FullscreenBackground::Animated,
+                            ),
+                            choice(
+                                SettingsButton::FullscreenBg(FullscreenBackground::Solid),
+                                "Solid",
+                                fullscreen_bg == FullscreenBackground::Solid,
+                            ),
+                        ],
+                        cx,
                     ),
-                    choice(
-                        SettingsButton::FullscreenBg(FullscreenBackground::Vibrant),
-                        "Vibrant",
-                        fullscreen_bg == FullscreenBackground::Vibrant,
+                    this.choice_row(
+                        "Cover size",
+                        None,
+                        [
+                            FullscreenCoverSize::Fixed,
+                            FullscreenCoverSize::Medium,
+                            FullscreenCoverSize::Large,
+                            FullscreenCoverSize::Huge,
+                        ]
+                        .into_iter()
+                        .map(|size| {
+                            (
+                                SettingsButton::FullscreenCover(size),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "fullscreen-cover-{}",
+                                    size.label()
+                                ))),
+                                size.label().into(),
+                                fullscreen_cover == size,
+                            )
+                        })
+                        .collect(),
+                        cx,
                     ),
-                    choice(
-                        SettingsButton::FullscreenBg(FullscreenBackground::BlurredArt),
-                        "Blurred art",
-                        fullscreen_bg == FullscreenBackground::BlurredArt,
+                    this.switch_row(
+                        SettingsSwitch::FullscreenVolume,
+                        "fullscreen-volume",
+                        fullscreen_volume,
+                        false,
+                        "Volume slider",
+                        None,
+                        cx,
                     ),
-                    choice(
-                        SettingsButton::FullscreenBg(FullscreenBackground::Animated),
-                        "Animated",
-                        fullscreen_bg == FullscreenBackground::Animated,
-                    ),
-                    choice(
-                        SettingsButton::FullscreenBg(FullscreenBackground::Solid),
-                        "Solid",
-                        fullscreen_bg == FullscreenBackground::Solid,
-                    ),
-                ],
-                cx,
-            ),
-            self.choice_row(
-                "Cover size",
-                None,
-                [
-                    FullscreenCoverSize::Fixed,
-                    FullscreenCoverSize::Medium,
-                    FullscreenCoverSize::Large,
-                    FullscreenCoverSize::Huge,
-                ]
-                .into_iter()
-                .map(|size| {
-                    (
-                        SettingsButton::FullscreenCover(size),
-                        gpui::ElementId::from(gpui::SharedString::from(format!(
-                            "fullscreen-cover-{}",
-                            size.label()
-                        ))),
-                        size.label().into(),
-                        fullscreen_cover == size,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::FullscreenVolume,
-                "fullscreen-volume",
-                fullscreen_volume,
-                false,
-                "Volume slider",
-                None,
-                cx,
-            ),
-        ];
-        let fullscreen_section = fullscreen_section
-            .child(setting_list(fullscreen_rows, cx))
-            .child(self.note(COVER_GROWTH_NOTE, cx));
+                ];
+                fullscreen_section
+                    .child(setting_list(fullscreen_rows, cx))
+                    .child(this.note(COVER_GROWTH_NOTE, cx))
+                    .into_any_element()
+            },
+        );
 
         // Player bar: how the bar looks, then what it carries. The two
         // switches that only apply to one style follow the style itself, so
         // one appearing turns up right under the buttons that brought it.
-        const FLOATING_NOTE: &str = "Floating draws the player bar as a rounded card \
+        let player_bar_section = self.build_section_card(
+            4,
+            "Player bar",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const FLOATING_NOTE: &str = "Floating draws the player bar as a rounded card \
              hovering over the content instead of a docked strip, matching the fullscreen \
              overlay's panels.";
-        const TRANSLUCENT_NOTE: &str = "See-through lets the page show through the floating \
+                const TRANSLUCENT_NOTE: &str = "See-through lets the page show through the floating \
              card. Off is the solid card, which stays readable over cover art.";
-        const TINT_NOTE: &str = "The Adaptive theme washes the player bar with the playing \
+                const TINT_NOTE: &str = "The Adaptive theme washes the player bar with the playing \
              track's colour. Turn the tint off for the plain panel background; the accent \
              stays on the buttons, sliders and seek bar.";
-        const WAVEFORM_NOTE: &str = "The waveform seek bar reads each local track or \
+                const WAVEFORM_NOTE: &str = "The waveform seek bar reads each local track or \
              downloads each remote track a second time to decode it, so remote music uses \
              extra bandwidth.";
-        let player_bar_section = self.section_with_notes(
-            "Player bar",
-            &[FLOATING_NOTE, TRANSLUCENT_NOTE, TINT_NOTE],
-            cx,
+                let player_bar_section = this.section_with_notes(
+                    "Player bar",
+                    &[FLOATING_NOTE, TRANSLUCENT_NOTE, TINT_NOTE],
+                    cx,
+                );
+                let style_rows = [
+                    this.choice_row(
+                        "Style",
+                        None,
+                        vec![
+                            (
+                                SettingsButton::PlayerBarStyle(PlayerBarStyle::Docked),
+                                "Docked".into(),
+                                PlayerBarStyle::Docked.label().into(),
+                                player_bar_style == PlayerBarStyle::Docked,
+                            ),
+                            (
+                                SettingsButton::PlayerBarStyle(PlayerBarStyle::Floating),
+                                "Floating".into(),
+                                PlayerBarStyle::Floating.label().into(),
+                                player_bar_style == PlayerBarStyle::Floating,
+                            ),
+                        ],
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::PlayerBarTranslucent,
+                        "player-bar-translucent",
+                        player_bar_translucent,
+                        translucent_disabled,
+                        "See-through",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::PlayerBarTint,
+                        "player-bar-tint",
+                        player_bar_tint,
+                        tint_disabled,
+                        "Cover tint",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::HideIdlePlayerBar,
+                        "hide-idle-player-bar",
+                        hide_idle_player_bar,
+                        false,
+                        "Hide when idle",
+                        Some("Nothing playing and the queue empty"),
+                        cx,
+                    ),
+                ];
+                let player_bar_section = player_bar_section
+                    .child(setting_list(style_rows, cx))
+                    .child(this.note(FLOATING_NOTE, cx))
+                    .child(this.note_if(!translucent_disabled, TRANSLUCENT_NOTE, cx))
+                    .child(this.note_if(!tint_disabled, TINT_NOTE, cx))
+                    .child(crate::ui::divider())
+                    .child(this.subheading_with_notes("Contents", &[WAVEFORM_NOTE], cx));
+                let contents_rows = [
+                    this.switch_row(
+                        SettingsSwitch::WaveformSeekbar,
+                        "waveform-seekbar",
+                        waveform,
+                        false,
+                        "Waveform progress bar",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::WaveformDrag,
+                        "waveform-drag",
+                        waveform_drag,
+                        waveform_drag_disabled,
+                        "Drag the waveform",
+                        Some("Seeks on release"),
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::StreamInfoBar,
+                        "stream-info-bar",
+                        stream_info,
+                        false,
+                        "Stream info",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::DetailedVolume,
+                        "detailed-volume",
+                        detailed_volume,
+                        false,
+                        "Detailed volume control",
+                        None,
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::ShowQueueButton,
+                        "show-queue-button",
+                        show_queue_button,
+                        false,
+                        "Queue button",
+                        None,
+                        cx,
+                    ),
+                ];
+                player_bar_section
+                    .child(setting_list(contents_rows, cx))
+                    .child(this.note(WAVEFORM_NOTE, cx))
+                    .into_any_element()
+            },
         );
-        let style_rows = [
-            self.choice_row(
-                "Style",
-                None,
-                vec![
-                    (
-                        SettingsButton::PlayerBarStyle(PlayerBarStyle::Docked),
-                        "Docked".into(),
-                        PlayerBarStyle::Docked.label().into(),
-                        player_bar_style == PlayerBarStyle::Docked,
-                    ),
-                    (
-                        SettingsButton::PlayerBarStyle(PlayerBarStyle::Floating),
-                        "Floating".into(),
-                        PlayerBarStyle::Floating.label().into(),
-                        player_bar_style == PlayerBarStyle::Floating,
-                    ),
-                ],
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::PlayerBarTranslucent,
-                "player-bar-translucent",
-                player_bar_translucent,
-                translucent_disabled,
-                "See-through",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::PlayerBarTint,
-                "player-bar-tint",
-                player_bar_tint,
-                tint_disabled,
-                "Cover tint",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::HideIdlePlayerBar,
-                "hide-idle-player-bar",
-                hide_idle_player_bar,
-                false,
-                "Hide when idle",
-                Some("Nothing playing and the queue empty"),
-                cx,
-            ),
-        ];
-        let player_bar_section = player_bar_section
-            .child(setting_list(style_rows, cx))
-            .child(self.note(FLOATING_NOTE, cx))
-            .child(self.note_if(!translucent_disabled, TRANSLUCENT_NOTE, cx))
-            .child(self.note_if(!tint_disabled, TINT_NOTE, cx))
-            .child(crate::ui::divider())
-            .child(self.subheading_with_notes("Contents", &[WAVEFORM_NOTE], cx));
-        let contents_rows = [
-            self.switch_row(
-                SettingsSwitch::WaveformSeekbar,
-                "waveform-seekbar",
-                waveform,
-                false,
-                "Waveform progress bar",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::WaveformDrag,
-                "waveform-drag",
-                waveform_drag,
-                waveform_drag_disabled,
-                "Drag the waveform",
-                Some("Seeks on release"),
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::StreamInfoBar,
-                "stream-info-bar",
-                stream_info,
-                false,
-                "Stream info",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::DetailedVolume,
-                "detailed-volume",
-                detailed_volume,
-                false,
-                "Detailed volume control",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::ShowQueueButton,
-                "show-queue-button",
-                show_queue_button,
-                false,
-                "Queue button",
-                None,
-                cx,
-            ),
-        ];
-        let player_bar_section = player_bar_section
-            .child(setting_list(contents_rows, cx))
-            .child(self.note(WAVEFORM_NOTE, cx));
 
         // Audio: where the sound goes and how loud it is.
-        const SYSTEM_DEFAULT_NOTE: &str = "System default follows the desktop's choice. A \
+        let audio_section = self.build_section_card(
+            5,
+            "Audio",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const SYSTEM_DEFAULT_NOTE: &str = "System default follows the desktop's choice. A \
              chosen device that disconnects pauses playback until it comes back.";
-        const REPLAYGAIN_NOTE: &str = "ReplayGain evens out perceived volume using each \
+                const REPLAYGAIN_NOTE: &str = "ReplayGain evens out perceived volume using each \
              file's tags. Track normalizes every song; Album keeps an album's relative \
              loudness; Auto uses album gain when playing a whole album and track gain \
              otherwise. The player bar shows the applied gain (and the auto-chosen mode).";
-        const PREAMP_NOTE: &str = "The pre-amp is added to every ReplayGain adjustment. \
+                const PREAMP_NOTE: &str = "The pre-amp is added to every ReplayGain adjustment. \
              Tags aim for a fairly quiet reference level; a few dB brings normalised tracks \
              closer to everything else. Untagged tracks are left alone.";
-        const CLIP_GUARD_NOTE: &str = "Prevent clipping holds each boost under the track's \
+                const CLIP_GUARD_NOTE: &str = "Prevent clipping holds each boost under the track's \
              peak so it never distorts. Off lets quiet tracks with loud peaks reach the full \
              target.";
-        let chosen = self.output_choice(cx);
-        let direct_chosen = matches!(chosen, OutputChoice::Direct(_));
-        let (preamp, clip_guard) = {
-            let s = &self.session.read(cx).settings;
-            (s.replay_gain_preamp, s.replay_gain_prevent_clipping)
-        };
-        let clip_guard_disabled = self.switch_disabled(SettingsSwitch::ReplayGainClipGuard, cx);
-        let options = self.output_options(cx);
-        let trigger_label = options
-            .iter()
-            .find(|o| o.choice == chosen)
-            .map(|o| o.label.clone())
-            .unwrap_or_else(|| "System default".to_string());
-        // Opened before its controls: `section` records where its first vi
-        // control lands.
-        let audio_section = self.section("Audio", cx).child(self.subheading_with_notes(
-            "Output device",
-            &[SYSTEM_DEFAULT_NOTE, DIRECT_OUTPUT_NOTE],
-            cx,
-        ));
-        let output_menu_view = cx.entity();
-        let menu_options = options.clone();
-        let listing = self.devices.is_none();
-        let output_dropdown = self.vi_control(
-            SettingsAction::OutputDevice,
-            Button::new("output-device")
-                // A child rather than `.label`: the label is `flex_none`, so
-                // a long sink name ran past the card instead of ellipsizing.
-                .child(div().min_w_0().truncate().child(trigger_label))
-                .flex_shrink()
-                .min_w_0()
-                .max_w_full()
-                .dropdown_caret(true)
-                .outline()
-                .small()
-                .dropdown_menu(move |menu, _window, _cx| {
-                    let mut menu = menu.max_h(px(FONT_SIZE_MENU_MAX_H)).scrollable(true);
-                    let mut group = None;
-                    for option in &menu_options {
-                        if group != Some(option.group) {
-                            if group.is_some() {
-                                menu = menu.separator();
+                let chosen = this.output_choice(cx);
+                let direct_chosen = matches!(chosen, OutputChoice::Direct(_));
+                let (preamp, clip_guard) = {
+                    let s = &this.session.read(cx).settings;
+                    (s.replay_gain_preamp, s.replay_gain_prevent_clipping)
+                };
+                let clip_guard_disabled =
+                    this.switch_disabled(SettingsSwitch::ReplayGainClipGuard, cx);
+                let options = this.output_options(cx);
+                let trigger_label = options
+                    .iter()
+                    .find(|o| o.choice == chosen)
+                    .map(|o| o.label.clone())
+                    .unwrap_or_else(|| "System default".to_string());
+                // Opened before its controls: `section` records where its first vi
+                // control lands.
+                let audio_section = this.section("Audio", cx).child(this.subheading_with_notes(
+                    "Output device",
+                    &[SYSTEM_DEFAULT_NOTE, DIRECT_OUTPUT_NOTE],
+                    cx,
+                ));
+                let output_menu_view = cx.entity();
+                let menu_options = options.clone();
+                let listing = this.devices.is_none();
+                let output_dropdown = this.vi_control(
+                    SettingsAction::OutputDevice,
+                    Button::new("output-device")
+                        // A child rather than `.label`: the label is `flex_none`, so
+                        // a long sink name ran past the card instead of ellipsizing.
+                        .child(div().min_w_0().truncate().child(trigger_label))
+                        .flex_shrink()
+                        .min_w_0()
+                        .max_w_full()
+                        .dropdown_caret(true)
+                        .outline()
+                        .small()
+                        .dropdown_menu(move |menu, _window, _cx| {
+                            let mut menu = menu.max_h(px(FONT_SIZE_MENU_MAX_H)).scrollable(true);
+                            let mut group = None;
+                            for option in &menu_options {
+                                if group != Some(option.group) {
+                                    if group.is_some() {
+                                        menu = menu.separator();
+                                    }
+                                    group = Some(option.group);
+                                    menu = menu.label(option.group.title());
+                                }
+                                let view = output_menu_view.clone();
+                                let choice = option.choice.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(option.label.clone())
+                                        .checked(option.choice == chosen)
+                                        .on_click(move |_, _, cx: &mut gpui::App| {
+                                            view.update(cx, |settings, cx| {
+                                                settings.set_output(choice.clone(), cx);
+                                            });
+                                        }),
+                                );
                             }
-                            group = Some(option.group);
-                            menu = menu.label(option.group.title());
+                            if listing {
+                                menu = menu.label("Looking for devices…");
+                            }
+                            menu
+                        }),
+                    cx,
+                );
+                let refresh = this
+                    .label_btn(
+                        SettingsButton::RefreshDevices,
+                        "refresh-devices",
+                        "Refresh",
+                        false,
+                        cx,
+                    )
+                    .into_any_element();
+                // A dot and a short label say at a glance whether the card is really
+                // open directly; the muted detail carries the format or the reason.
+                let (dot, label, detail) = {
+                    let p = this.player.read(cx);
+                    let theme = cx.theme();
+                    match (&p.output_direct, &p.direct_error, &p.output_device) {
+                        (Some(format), _, _) if format.contains("resampled") => {
+                            (theme.warning, "Direct, resampled", format.clone())
                         }
-                        let view = output_menu_view.clone();
-                        let choice = option.choice.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(option.label.clone())
-                                .checked(option.choice == chosen)
-                                .on_click(move |_, _, cx: &mut gpui::App| {
-                                    view.update(cx, |settings, cx| {
-                                        settings.set_output(choice.clone(), cx);
-                                    });
-                                }),
-                        );
+                        (Some(format), _, _) => (theme.success, "Bit-perfect", format.clone()),
+                        (None, Some(err), Some(d)) if direct_chosen => (
+                            theme.danger,
+                            "Direct unavailable",
+                            format!("{err}. Playing through {d}"),
+                        ),
+                        (_, _, Some(d)) => (theme.info, "System output", d.clone()),
+                        _ if direct_chosen => (
+                            theme.muted_foreground.opacity(0.5),
+                            "Direct",
+                            "The card opens with the next track".to_string(),
+                        ),
+                        _ => (
+                            theme.muted_foreground.opacity(0.5),
+                            "No output",
+                            "Opens with the next track".to_string(),
+                        ),
                     }
-                    if listing {
-                        menu = menu.label("Looking for devices…");
-                    }
-                    menu
-                }),
-            cx,
-        );
-        let refresh = self
-            .label_btn(
-                SettingsButton::RefreshDevices,
-                "refresh-devices",
-                "Refresh",
-                false,
-                cx,
-            )
-            .into_any_element();
-        // A dot and a short label say at a glance whether the card is really
-        // open directly; the muted detail carries the format or the reason.
-        let (dot, label, detail) = {
-            let p = self.player.read(cx);
-            let theme = cx.theme();
-            match (&p.output_direct, &p.direct_error, &p.output_device) {
-                (Some(format), _, _) if format.contains("resampled") => {
-                    (theme.warning, "Direct, resampled", format.clone())
-                }
-                (Some(format), _, _) => (theme.success, "Bit-perfect", format.clone()),
-                (None, Some(err), Some(d)) if direct_chosen => (
-                    theme.danger,
-                    "Direct unavailable",
-                    format!("{err}. Playing through {d}"),
-                ),
-                (_, _, Some(d)) => (theme.info, "System output", d.clone()),
-                _ if direct_chosen => (
-                    theme.muted_foreground.opacity(0.5),
-                    "Direct",
-                    "The card opens with the next track".to_string(),
-                ),
-                _ => (
-                    theme.muted_foreground.opacity(0.5),
-                    "No output",
-                    "Opens with the next track".to_string(),
-                ),
-            }
-        };
-        let status = h_flex()
-            .id("output-status")
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .items_center()
-            .text_xs()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_1p5()
-                    .items_center()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(dot.opacity(0.5))
-                    .bg(dot.opacity(0.12))
-                    .child(div().size(px(7.)).rounded_full().bg(dot))
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .child(label),
-                    ),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(detail.clone()),
-            )
-            .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx));
-        let rg_on = replay_gain != ReplayGainMode::Off && !direct_chosen;
-        let output_rows = [
-            Some(
-                h_flex()
+                };
+                let status = h_flex()
+                    .id("output-status")
                     .w_full()
+                    .min_w_0()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(output_dropdown))
-                    .child(refresh)
-                    .into_any_element(),
-            ),
-            Some(status.into_any_element()),
-        ];
-        let mut audio_section = audio_section
-            .child(setting_list(output_rows, cx))
-            .child(self.note(SYSTEM_DEFAULT_NOTE, cx))
-            .child(self.note(DIRECT_OUTPUT_NOTE, cx));
-        // ReplayGain is a volume change, and a card opened directly takes the
-        // samples untouched — the whole group stands down until it is left.
-        // The pre-amp and the clip guard only matter while something is being
-        // normalised — hidden rather than greyed out, like a dependent switch.
-        if !direct_chosen {
-            audio_section =
-                audio_section
-                    .child(crate::ui::divider())
-                    .child(self.subheading_with_notes(
-                        "ReplayGain",
-                        &[REPLAYGAIN_NOTE, PREAMP_NOTE, CLIP_GUARD_NOTE],
-                        cx,
-                    ));
-            let mode_row = self.choice_row(
-                "Mode",
-                None,
-                [
-                    (ReplayGainMode::Off, "Off"),
-                    (ReplayGainMode::Track, "Track"),
-                    (ReplayGainMode::Album, "Album"),
-                    (ReplayGainMode::Auto, "Auto"),
-                ]
-                .into_iter()
-                .map(|(mode, label)| {
-                    (
-                        SettingsButton::ReplayGain(mode),
-                        gpui::ElementId::from(gpui::SharedString::from(format!("rg-{label}"))),
-                        label.into(),
-                        replay_gain == mode,
+                    .text_xs()
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1p5()
+                            .items_center()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(dot.opacity(0.5))
+                            .bg(dot.opacity(0.12))
+                            .child(div().size(px(7.)).rounded_full().bg(dot))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child(label),
+                            ),
                     )
-                })
-                .collect(),
-                cx,
-            );
-            let preamp_row = rg_on
-                .then(|| {
-                    let choices = [-6i8, -3, 0, 3, 6]
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(detail.clone()),
+                    )
+                    .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx));
+                let rg_on = replay_gain != ReplayGainMode::Off && !direct_chosen;
+                let output_rows = [
+                    Some(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(output_dropdown))
+                            .child(refresh)
+                            .into_any_element(),
+                    ),
+                    Some(status.into_any_element()),
+                ];
+                let mut audio_section = audio_section
+                    .child(setting_list(output_rows, cx))
+                    .child(this.note(SYSTEM_DEFAULT_NOTE, cx))
+                    .child(this.note(DIRECT_OUTPUT_NOTE, cx));
+                // ReplayGain is a volume change, and a card opened directly takes the
+                // samples untouched — the whole group stands down until it is left.
+                // The pre-amp and the clip guard only matter while something is being
+                // normalised — hidden rather than greyed out, like a dependent switch.
+                if !direct_chosen {
+                    audio_section = audio_section.child(crate::ui::divider()).child(
+                        this.subheading_with_notes(
+                            "ReplayGain",
+                            &[REPLAYGAIN_NOTE, PREAMP_NOTE, CLIP_GUARD_NOTE],
+                            cx,
+                        ),
+                    );
+                    let mode_row = this.choice_row(
+                        "Mode",
+                        None,
+                        [
+                            (ReplayGainMode::Off, "Off"),
+                            (ReplayGainMode::Track, "Track"),
+                            (ReplayGainMode::Album, "Album"),
+                            (ReplayGainMode::Auto, "Auto"),
+                        ]
                         .into_iter()
-                        .map(|db| {
-                            let label = if db > 0 {
-                                format!("+{db} dB")
-                            } else {
-                                format!("{db} dB")
-                            };
+                        .map(|(mode, label)| {
                             (
-                                SettingsButton::Preamp(db),
-                                gpui::ElementId::from(("rg-preamp", (db + 6) as usize)),
+                                SettingsButton::ReplayGain(mode),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "rg-{label}"
+                                ))),
                                 label.into(),
-                                (preamp - f32::from(db)).abs() < 0.05,
+                                replay_gain == mode,
                             )
                         })
-                        .collect();
-                    self.choice_row("Pre-amp", None, choices, cx)
-                })
-                .flatten();
-            let clip_row = self.switch_row(
-                SettingsSwitch::ReplayGainClipGuard,
-                "rg-clip-guard",
-                clip_guard,
-                clip_guard_disabled,
-                "Prevent clipping",
-                None,
-                cx,
-            );
-            audio_section = audio_section
-                .child(setting_list([mode_row, preamp_row, clip_row], cx))
-                .child(self.note(REPLAYGAIN_NOTE, cx))
-                .child(self.note_if(rg_on, PREAMP_NOTE, cx))
-                .child(self.note_if(!clip_guard_disabled, CLIP_GUARD_NOTE, cx));
-        }
+                        .collect(),
+                        cx,
+                    );
+                    let preamp_row = rg_on
+                        .then(|| {
+                            let choices = [-6i8, -3, 0, 3, 6]
+                                .into_iter()
+                                .map(|db| {
+                                    let label = if db > 0 {
+                                        format!("+{db} dB")
+                                    } else {
+                                        format!("{db} dB")
+                                    };
+                                    (
+                                        SettingsButton::Preamp(db),
+                                        gpui::ElementId::from(("rg-preamp", (db + 6) as usize)),
+                                        label.into(),
+                                        (preamp - f32::from(db)).abs() < 0.05,
+                                    )
+                                })
+                                .collect();
+                            this.choice_row("Pre-amp", None, choices, cx)
+                        })
+                        .flatten();
+                    let clip_row = this.switch_row(
+                        SettingsSwitch::ReplayGainClipGuard,
+                        "rg-clip-guard",
+                        clip_guard,
+                        clip_guard_disabled,
+                        "Prevent clipping",
+                        None,
+                        cx,
+                    );
+                    audio_section = audio_section
+                        .child(setting_list([mode_row, preamp_row, clip_row], cx))
+                        .child(this.note(REPLAYGAIN_NOTE, cx))
+                        .child(this.note_if(rg_on, PREAMP_NOTE, cx))
+                        .child(this.note_if(!clip_guard_disabled, CLIP_GUARD_NOTE, cx));
+                }
+                audio_section.into_any_element()
+            },
+        );
 
         // Playback: what happens to the queue.
-        const SCROBBLE_TO_SERVER_NOTE: &str = "Server tracks are scrobbled to Navidrome, \
+        let playback_section = self.build_section_card(
+            6,
+            "Playback",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const SCROBBLE_TO_SERVER_NOTE: &str = "Server tracks are scrobbled to Navidrome, \
              which forwards them to Last.fm or ListenBrainz if it is set up to. Local plays \
              are under Connections.";
-        const QUEUE_END_NOTE: &str = "When the queue ends, Keep leaves the finished queue and \
+                const QUEUE_END_NOTE: &str =
+                    "When the queue ends, Keep leaves the finished queue and \
              last track in the player bar; Clear empties the queue and resets the player bar.";
-        let playback_section =
-            self.section_with_notes("Playback", &[SCROBBLE_TO_SERVER_NOTE, QUEUE_END_NOTE], cx);
-        let playback_rows = [
-            self.switch_row(
-                SettingsSwitch::ResumePlayback,
-                "resume-playback",
-                resume_playback,
-                false,
-                "Resume where you left off",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::DefaultShuffle,
-                "default-shuffle",
-                default_shuffle,
-                false,
-                "Shuffle on by default",
-                None,
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::Scrobble,
-                "scrobble",
-                scrobble_enabled,
-                false,
-                "Scrobble plays to server",
-                None,
-                cx,
-            ),
-            self.choice_row(
-                "When the queue ends",
-                None,
-                vec![
-                    choice(
-                        SettingsButton::QueueEnd(QueueEndBehavior::Keep),
-                        "Keep queue",
-                        queue_end == QueueEndBehavior::Keep,
+                let playback_section = this.section_with_notes(
+                    "Playback",
+                    &[SCROBBLE_TO_SERVER_NOTE, QUEUE_END_NOTE],
+                    cx,
+                );
+                let playback_rows = [
+                    this.switch_row(
+                        SettingsSwitch::ResumePlayback,
+                        "resume-playback",
+                        resume_playback,
+                        false,
+                        "Resume where you left off",
+                        None,
+                        cx,
                     ),
-                    choice(
-                        SettingsButton::QueueEnd(QueueEndBehavior::Clear),
-                        "Clear queue",
-                        queue_end == QueueEndBehavior::Clear,
+                    this.switch_row(
+                        SettingsSwitch::DefaultShuffle,
+                        "default-shuffle",
+                        default_shuffle,
+                        false,
+                        "Shuffle on by default",
+                        None,
+                        cx,
                     ),
-                ],
-                cx,
-            ),
-            self.choice_row(
-                "Default repeat",
-                None,
-                [
-                    (RepeatMode::Off, "Off"),
-                    (RepeatMode::All, "All"),
-                    (RepeatMode::One, "One"),
-                ]
-                .into_iter()
-                .map(|(mode, label)| {
-                    (
-                        SettingsButton::Repeat(mode),
-                        gpui::ElementId::from(gpui::SharedString::from(format!("repeat-{label}"))),
-                        label.into(),
-                        default_repeat == mode,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-        ];
-        let playback_section = playback_section
-            .child(setting_list(playback_rows, cx))
-            .child(self.note(SCROBBLE_TO_SERVER_NOTE, cx))
-            .child(self.note(QUEUE_END_NOTE, cx));
+                    this.switch_row(
+                        SettingsSwitch::Scrobble,
+                        "scrobble",
+                        scrobble_enabled,
+                        false,
+                        "Scrobble plays to server",
+                        None,
+                        cx,
+                    ),
+                    this.choice_row(
+                        "When the queue ends",
+                        None,
+                        vec![
+                            choice(
+                                SettingsButton::QueueEnd(QueueEndBehavior::Keep),
+                                "Keep queue",
+                                queue_end == QueueEndBehavior::Keep,
+                            ),
+                            choice(
+                                SettingsButton::QueueEnd(QueueEndBehavior::Clear),
+                                "Clear queue",
+                                queue_end == QueueEndBehavior::Clear,
+                            ),
+                        ],
+                        cx,
+                    ),
+                    this.choice_row(
+                        "Default repeat",
+                        None,
+                        [
+                            (RepeatMode::Off, "Off"),
+                            (RepeatMode::All, "All"),
+                            (RepeatMode::One, "One"),
+                        ]
+                        .into_iter()
+                        .map(|(mode, label)| {
+                            (
+                                SettingsButton::Repeat(mode),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "repeat-{label}"
+                                ))),
+                                label.into(),
+                                default_repeat == mode,
+                            )
+                        })
+                        .collect(),
+                        cx,
+                    ),
+                ];
+                playback_section
+                    .child(setting_list(playback_rows, cx))
+                    .child(this.note(SCROBBLE_TO_SERVER_NOTE, cx))
+                    .child(this.note(QUEUE_END_NOTE, cx))
+                    .into_any_element()
+            },
+        );
 
         // Browsing
-        const COVER_SIZE_NOTE: &str = "Cover size is roughly how big album covers are. The \
+        let browsing_section = self.build_section_card(
+            7,
+            "Browsing",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const COVER_SIZE_NOTE: &str = "Cover size is roughly how big album covers are. The \
              exact size and the number per row adapt to the window so the grid fills its \
              width.";
-        const CLASSIC_CARDS_NOTE: &str = "Classic album cards put the padding back around the \
+                const CLASSIC_CARDS_NOTE: &str =
+                    "Classic album cards put the padding back around the \
              cover and round all four of its corners. By default the cover fills the card \
              instead, edge to edge inside the border, and runs flat into the title below. The \
              cards keep the width they had either way, so the grid's columns do not move.";
-        const CARD_STYLE_NOTE: &str = "Album cards draw every album grid as cards with the \
+                const CARD_STYLE_NOTE: &str = "Album cards draw every album grid as cards with the \
              title underneath, or as a gallery: the covers alone, packed tight, with title \
              and artist shown on hover. The Timeline tab follows it too.";
-        const TIMELINE_NOTE: &str = "Timeline groups sets how finely the Albums page's \
+                const TIMELINE_NOTE: &str = "Timeline groups sets how finely the Albums page's \
              Timeline tab heads its albums by the date they were added.";
-        const ARTIST_COVERS_NOTE: &str = "Artist page covers size the album cards on an \
+                const ARTIST_COVERS_NOTE: &str = "Artist page covers size the album cards on an \
              artist's page. Match follows the cover size above; the rest size that page on \
              its own.";
-        const VI_NOTE: &str = "j/k sidebar+grid, h/l history, : commands, / search, ? help";
-        let browsing_section = self.section_with_notes(
-            "Browsing",
-            &[
-                COVER_SIZE_NOTE,
-                CARD_STYLE_NOTE,
-                CLASSIC_CARDS_NOTE,
-                TIMELINE_NOTE,
-                ARTIST_COVERS_NOTE,
-            ],
-            cx,
+                const VI_NOTE: &str = "j/k sidebar+grid, h/l history, : commands, / search, ? help";
+                let browsing_section = this.section_with_notes(
+                    "Browsing",
+                    &[
+                        COVER_SIZE_NOTE,
+                        CARD_STYLE_NOTE,
+                        CLASSIC_CARDS_NOTE,
+                        TIMELINE_NOTE,
+                        ARTIST_COVERS_NOTE,
+                    ],
+                    cx,
+                );
+                let browsing_rows = [
+                    this.choice_row(
+                        "Open at startup",
+                        None,
+                        [
+                            (DefaultPage::Albums, "Albums"),
+                            (DefaultPage::Artists, "Artists"),
+                            (DefaultPage::Favorites, "Favorites"),
+                            (DefaultPage::Recent, "Recent"),
+                            (DefaultPage::Radio, "Radio"),
+                        ]
+                        .into_iter()
+                        .map(|(page, label)| {
+                            (
+                                SettingsButton::DefaultPage(page),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "default-page-{label}"
+                                ))),
+                                label.into(),
+                                default_page == page,
+                            )
+                        })
+                        .collect(),
+                        cx,
+                    ),
+                    this.choice_row(
+                        "Cover size",
+                        None,
+                        [
+                            (CoverSize::Small, "Small"),
+                            (CoverSize::Medium, "Medium"),
+                            (CoverSize::Large, "Large"),
+                            (CoverSize::ExtraLarge, "Extra large"),
+                        ]
+                        .into_iter()
+                        .map(|(size, label)| {
+                            (
+                                SettingsButton::CoverSize(size),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "cover-size-{label}"
+                                ))),
+                                label.into(),
+                                cover_size == size,
+                            )
+                        })
+                        .collect(),
+                        cx,
+                    ),
+                    this.choice_row(
+                        "Album cards",
+                        None,
+                        [
+                            (AlbumCardStyle::Cards, "Cards"),
+                            (AlbumCardStyle::Gallery, "Gallery"),
+                        ]
+                        .into_iter()
+                        .map(|(style, label)| {
+                            (
+                                SettingsButton::AlbumCardStyle(style),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "album-card-style-{label}"
+                                ))),
+                                label.into(),
+                                album_card_style == style,
+                            )
+                        })
+                        .collect(),
+                        cx,
+                    ),
+                    // Gallery tiles have no card chrome to put back.
+                    this.switch_row(
+                        SettingsSwitch::ClassicAlbumCards,
+                        "classic-album-cards",
+                        classic_album_cards,
+                        album_card_style == AlbumCardStyle::Gallery,
+                        "Classic album cards",
+                        None,
+                        cx,
+                    ),
+                    this.choice_row(
+                        "Timeline groups",
+                        None,
+                        [
+                            (TimelineGrouping::Day, "Day"),
+                            (TimelineGrouping::Week, "Week"),
+                            (TimelineGrouping::Month, "Month"),
+                            (TimelineGrouping::Year, "Year"),
+                        ]
+                        .into_iter()
+                        .map(|(grouping, label)| {
+                            (
+                                SettingsButton::TimelineGrouping(grouping),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "timeline-grouping-{label}"
+                                ))),
+                                label.into(),
+                                timeline_grouping == grouping,
+                            )
+                        })
+                        .collect(),
+                        cx,
+                    ),
+                    this.choice_row(
+                        "Artist page covers",
+                        None,
+                        [
+                            ArtistAlbumSize::Match,
+                            ArtistAlbumSize::Small,
+                            ArtistAlbumSize::Medium,
+                            ArtistAlbumSize::Large,
+                            ArtistAlbumSize::ExtraLarge,
+                        ]
+                        .into_iter()
+                        .map(|size| {
+                            // Prefixed: the cover sizes above carry the same labels,
+                            // and an element id is page-wide.
+                            (
+                                SettingsButton::ArtistAlbumSize(size),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "artist-album-size-{}",
+                                    size.label()
+                                ))),
+                                size.label().into(),
+                                artist_album_size == size,
+                            )
+                        })
+                        .collect(),
+                        cx,
+                    ),
+                    this.choice_row(
+                        "Track info",
+                        Some("Shown next to song titles in album and playlist views"),
+                        [
+                            (TrackInfoField::Artist, "Artist", track_info.artist),
+                            (TrackInfoField::Album, "Album", track_info.album),
+                            (TrackInfoField::Year, "Year", track_info.year),
+                            (TrackInfoField::Genre, "Genre", track_info.genre),
+                            (TrackInfoField::Bitrate, "Bitrate", track_info.bitrate),
+                            (TrackInfoField::Plays, "Play count", track_info.plays),
+                        ]
+                        .into_iter()
+                        .map(|(field, label, on)| {
+                            (
+                                SettingsButton::TrackInfo(field),
+                                gpui::ElementId::from(gpui::SharedString::from(format!(
+                                    "track-info-{label}"
+                                ))),
+                                label.into(),
+                                on,
+                            )
+                        })
+                        .collect(),
+                        cx,
+                    ),
+                ];
+                let browsing_section = browsing_section
+                    .child(setting_list(browsing_rows, cx))
+                    .child(this.note(COVER_SIZE_NOTE, cx))
+                    .child(this.note(CARD_STYLE_NOTE, cx))
+                    .child(this.note_if(
+                        album_card_style == AlbumCardStyle::Cards,
+                        CLASSIC_CARDS_NOTE,
+                        cx,
+                    ))
+                    .child(this.note(TIMELINE_NOTE, cx))
+                    .child(this.note(ARTIST_COVERS_NOTE, cx))
+                    .child(crate::ui::divider())
+                    .child(this.subheading("Keyboard", cx));
+                let keyboard_rows = [this.switch_row(
+                    SettingsSwitch::ViMode,
+                    "vi-mode",
+                    vi_mode,
+                    false,
+                    "Vi-style keyboard navigation",
+                    Some(VI_NOTE),
+                    cx,
+                )];
+                browsing_section
+                    .child(setting_list(keyboard_rows, cx))
+                    .into_any_element()
+            },
         );
-        let browsing_rows = [
-            self.choice_row(
-                "Open at startup",
-                None,
-                [
-                    (DefaultPage::Albums, "Albums"),
-                    (DefaultPage::Artists, "Artists"),
-                    (DefaultPage::Favorites, "Favorites"),
-                    (DefaultPage::Recent, "Recent"),
-                    (DefaultPage::Radio, "Radio"),
-                ]
-                .into_iter()
-                .map(|(page, label)| {
-                    (
-                        SettingsButton::DefaultPage(page),
-                        gpui::ElementId::from(gpui::SharedString::from(format!(
-                            "default-page-{label}"
-                        ))),
-                        label.into(),
-                        default_page == page,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-            self.choice_row(
-                "Cover size",
-                None,
-                [
-                    (CoverSize::Small, "Small"),
-                    (CoverSize::Medium, "Medium"),
-                    (CoverSize::Large, "Large"),
-                    (CoverSize::ExtraLarge, "Extra large"),
-                ]
-                .into_iter()
-                .map(|(size, label)| {
-                    (
-                        SettingsButton::CoverSize(size),
-                        gpui::ElementId::from(gpui::SharedString::from(format!(
-                            "cover-size-{label}"
-                        ))),
-                        label.into(),
-                        cover_size == size,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-            self.choice_row(
-                "Album cards",
-                None,
-                [
-                    (AlbumCardStyle::Cards, "Cards"),
-                    (AlbumCardStyle::Gallery, "Gallery"),
-                ]
-                .into_iter()
-                .map(|(style, label)| {
-                    (
-                        SettingsButton::AlbumCardStyle(style),
-                        gpui::ElementId::from(gpui::SharedString::from(format!(
-                            "album-card-style-{label}"
-                        ))),
-                        label.into(),
-                        album_card_style == style,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-            // Gallery tiles have no card chrome to put back.
-            self.switch_row(
-                SettingsSwitch::ClassicAlbumCards,
-                "classic-album-cards",
-                classic_album_cards,
-                album_card_style == AlbumCardStyle::Gallery,
-                "Classic album cards",
-                None,
-                cx,
-            ),
-            self.choice_row(
-                "Timeline groups",
-                None,
-                [
-                    (TimelineGrouping::Day, "Day"),
-                    (TimelineGrouping::Week, "Week"),
-                    (TimelineGrouping::Month, "Month"),
-                    (TimelineGrouping::Year, "Year"),
-                ]
-                .into_iter()
-                .map(|(grouping, label)| {
-                    (
-                        SettingsButton::TimelineGrouping(grouping),
-                        gpui::ElementId::from(gpui::SharedString::from(format!(
-                            "timeline-grouping-{label}"
-                        ))),
-                        label.into(),
-                        timeline_grouping == grouping,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-            self.choice_row(
-                "Artist page covers",
-                None,
-                [
-                    ArtistAlbumSize::Match,
-                    ArtistAlbumSize::Small,
-                    ArtistAlbumSize::Medium,
-                    ArtistAlbumSize::Large,
-                    ArtistAlbumSize::ExtraLarge,
-                ]
-                .into_iter()
-                .map(|size| {
-                    // Prefixed: the cover sizes above carry the same labels,
-                    // and an element id is page-wide.
-                    (
-                        SettingsButton::ArtistAlbumSize(size),
-                        gpui::ElementId::from(gpui::SharedString::from(format!(
-                            "artist-album-size-{}",
-                            size.label()
-                        ))),
-                        size.label().into(),
-                        artist_album_size == size,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-            self.choice_row(
-                "Track info",
-                Some("Shown next to song titles in album and playlist views"),
-                [
-                    (TrackInfoField::Artist, "Artist", track_info.artist),
-                    (TrackInfoField::Album, "Album", track_info.album),
-                    (TrackInfoField::Year, "Year", track_info.year),
-                    (TrackInfoField::Genre, "Genre", track_info.genre),
-                    (TrackInfoField::Bitrate, "Bitrate", track_info.bitrate),
-                    (TrackInfoField::Plays, "Play count", track_info.plays),
-                ]
-                .into_iter()
-                .map(|(field, label, on)| {
-                    (
-                        SettingsButton::TrackInfo(field),
-                        gpui::ElementId::from(gpui::SharedString::from(format!(
-                            "track-info-{label}"
-                        ))),
-                        label.into(),
-                        on,
-                    )
-                })
-                .collect(),
-                cx,
-            ),
-        ];
-        let browsing_section = browsing_section
-            .child(setting_list(browsing_rows, cx))
-            .child(self.note(COVER_SIZE_NOTE, cx))
-            .child(self.note(CARD_STYLE_NOTE, cx))
-            .child(self.note_if(
-                album_card_style == AlbumCardStyle::Cards,
-                CLASSIC_CARDS_NOTE,
-                cx,
-            ))
-            .child(self.note(TIMELINE_NOTE, cx))
-            .child(self.note(ARTIST_COVERS_NOTE, cx))
-            .child(crate::ui::divider())
-            .child(self.subheading("Keyboard", cx));
-        let keyboard_rows = [self.switch_row(
-            SettingsSwitch::ViMode,
-            "vi-mode",
-            vi_mode,
-            false,
-            "Vi-style keyboard navigation",
-            Some(VI_NOTE),
-            cx,
-        )];
-        let browsing_section = browsing_section.child(setting_list(keyboard_rows, cx));
 
         // Streaming
-        const TRANSCODE_NOTE: &str = "Transcoding helps low-bandwidth connections but \
+        let streaming_section = self.build_section_card(
+            8,
+            "Streaming",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const TRANSCODE_NOTE: &str = "Transcoding helps low-bandwidth connections but \
              disables accurate seeking. Original streams the source file.";
-        let streaming_section = self.section_with_notes("Streaming", &[TRANSCODE_NOTE], cx);
-        let streaming_rows = [
-            self.choice_row(
-                "Format",
-                None,
-                vec![
-                    choice(SettingsButton::Format(None), "Original", format.is_none()),
-                    choice(
-                        SettingsButton::Format(Some("mp3")),
-                        "MP3",
-                        format.as_deref() == Some("mp3"),
+                let streaming_section = this.section_with_notes("Streaming", &[TRANSCODE_NOTE], cx);
+                let streaming_rows = [
+                    this.choice_row(
+                        "Format",
+                        None,
+                        vec![
+                            choice(SettingsButton::Format(None), "Original", format.is_none()),
+                            choice(
+                                SettingsButton::Format(Some("mp3")),
+                                "MP3",
+                                format.as_deref() == Some("mp3"),
+                            ),
+                            choice(
+                                SettingsButton::Format(Some("opus")),
+                                "Opus",
+                                format.as_deref() == Some("opus"),
+                            ),
+                        ],
+                        cx,
                     ),
-                    choice(
-                        SettingsButton::Format(Some("opus")),
-                        "Opus",
-                        format.as_deref() == Some("opus"),
+                    this.choice_row(
+                        "Max bitrate",
+                        None,
+                        [None, Some(128), Some(192), Some(320)]
+                            .into_iter()
+                            .map(|rate: Option<u32>| {
+                                let label = rate
+                                    .map_or_else(|| "No limit".to_string(), |r| format!("{r}k"));
+                                (
+                                    SettingsButton::Bitrate(rate),
+                                    gpui::ElementId::from(gpui::SharedString::from(format!(
+                                        "bitrate-{label}"
+                                    ))),
+                                    label.into(),
+                                    bitrate == rate,
+                                )
+                            })
+                            .collect(),
+                        cx,
                     ),
-                ],
-                cx,
-            ),
-            self.choice_row(
-                "Max bitrate",
-                None,
-                [None, Some(128), Some(192), Some(320)]
-                    .into_iter()
-                    .map(|rate: Option<u32>| {
-                        let label =
-                            rate.map_or_else(|| "No limit".to_string(), |r| format!("{r}k"));
-                        (
-                            SettingsButton::Bitrate(rate),
-                            gpui::ElementId::from(gpui::SharedString::from(format!(
-                                "bitrate-{label}"
-                            ))),
-                            label.into(),
-                            bitrate == rate,
-                        )
-                    })
-                    .collect(),
-                cx,
-            ),
-        ];
-        let streaming_section = streaming_section
-            .child(setting_list(streaming_rows, cx))
-            .child(self.note(TRANSCODE_NOTE, cx));
+                ];
+                streaming_section
+                    .child(setting_list(streaming_rows, cx))
+                    .child(this.note(TRANSCODE_NOTE, cx))
+                    .into_any_element()
+            },
+        );
 
         // Library: the two maintenance jobs, the local music folders, and the
         // artwork cache.
-        const MAINTENANCE_NOTE: &str = "Refresh in the sidebar picks up albums the server \
+        let library_section = self.build_section_card(
+            9,
+            "Library",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const MAINTENANCE_NOTE: &str = "Refresh in the sidebar picks up albums the server \
              already knows about. These maintenance jobs are slower and rarely needed.";
-        const PRECACHE_NOTE: &str = "Preloading downloads every album and artist cover in \
+                const PRECACHE_NOTE: &str = "Preloading downloads every album and artist cover in \
              the background, so the grids draw from disk instead of fetching as you scroll. \
              Runs after each library sync and only fetches what is missing. Large libraries \
              will fill the cache above, so raise it if covers start reappearing.";
-        let library_section = self
-            .section("Library", cx)
-            .child(self.subheading_with_notes("Maintenance", &[MAINTENANCE_NOTE], cx));
-        let maintenance_rows = [
-            self.vi_library_task(
-                SettingsButton::ScanServer,
-                "scan-server",
-                "Scan server library",
-                "Scan",
-                "Have the server re-read its music folders. Needed after adding \
+                let library_section = this
+                    .section("Library", cx)
+                    .child(this.subheading_with_notes("Maintenance", &[MAINTENANCE_NOTE], cx));
+                let maintenance_rows = [
+                    this.vi_library_task(
+                        SettingsButton::ScanServer,
+                        "scan-server",
+                        "Scan server library",
+                        "Scan",
+                        "Have the server re-read its music folders. Needed after adding \
                  files to the server itself. Requires an admin account.",
-                &server_scan_state,
-                cx,
-            ),
-            self.vi_library_task(
-                SettingsButton::RebuildCache,
-                "rebuild-cache",
-                "Rebuild local cache",
-                "Rebuild",
-                "Re-read local metadata and covers, then re-import every album \
+                        &server_scan_state,
+                        cx,
+                    ),
+                    this.vi_library_task(
+                        SettingsButton::RebuildCache,
+                        "rebuild-cache",
+                        "Rebuild local cache",
+                        "Rebuild",
+                        "Re-read local metadata and covers, then re-import every album \
                  from the server when connected. Never changes music files.",
-                &rebuild_state,
-                cx,
-            ),
-        ];
-        let library_section = library_section
-            .child(setting_list(maintenance_rows, cx))
-            .child(self.note(MAINTENANCE_NOTE, cx))
-            .child(crate::ui::divider())
-            .child(self.subheading("Local music", cx));
+                        &rebuild_state,
+                        cx,
+                    ),
+                ];
+                let library_section = library_section
+                    .child(setting_list(maintenance_rows, cx))
+                    .child(this.note(MAINTENANCE_NOTE, cx))
+                    .child(crate::ui::divider())
+                    .child(this.subheading("Local music", cx));
 
-        // Built after the maintenance rows, so the remove buttons come in
-        // document order for j/k navigation.
-        let mut local_rows: Vec<Option<gpui::AnyElement>> = Vec::new();
-        for (i, p) in local_music_dirs.iter().enumerate() {
-            let p_str = p.to_string_lossy().to_string();
-            local_rows.push(Some(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().text_sm().truncate().child(p_str))
-                    .child(
-                        self.vi_control(
-                            SettingsAction::Button(SettingsButton::RemoveLocalDir(i)),
-                            Button::new(("rm-local-dir", i))
-                                .ghost()
-                                .xsmall()
-                                .icon(gpui_component::Icon::new(gpui_component::IconName::Close))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_local_dir(i, cx);
-                                })),
-                            cx,
-                        ),
-                    )
-                    .into_any_element(),
-            ));
-        }
-        let dir_input = self.vi_control(
-            SettingsAction::DirInput,
-            div().w_full().child(Input::new(&self.dir_input).small()),
-            cx,
+                // Built after the maintenance rows, so the remove buttons come in
+                // document order for j/k navigation.
+                let mut local_rows: Vec<Option<gpui::AnyElement>> = Vec::new();
+                for (i, p) in local_music_dirs.iter().enumerate() {
+                    let p_str = p.to_string_lossy().to_string();
+                    local_rows.push(Some(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().text_sm().truncate().child(p_str))
+                            .child(
+                                this.vi_control(
+                                    SettingsAction::Button(SettingsButton::RemoveLocalDir(i)),
+                                    Button::new(("rm-local-dir", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(gpui_component::Icon::new(
+                                            gpui_component::IconName::Close,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_local_dir(i, cx);
+                                        })),
+                                    cx,
+                                ),
+                            )
+                            .into_any_element(),
+                    ));
+                }
+                let dir_input = this.vi_control(
+                    SettingsAction::DirInput,
+                    div().w_full().child(Input::new(&this.dir_input).small()),
+                    cx,
+                );
+                let add_dir = this.vi_control(
+                    SettingsAction::Button(SettingsButton::AddLocalDir),
+                    Button::new("add-local-dir")
+                        .small()
+                        .label("Add")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_local_dir(window, cx);
+                        })),
+                    cx,
+                );
+                local_rows.push(Some(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(dir_input))
+                        .child(add_dir)
+                        .into_any_element(),
+                ));
+                let library_section = library_section
+                    .child(setting_list(local_rows, cx))
+                    .child(crate::ui::divider())
+                    .child(this.subheading_with_notes("Artwork cache", &[PRECACHE_NOTE], cx));
+                let precache_message = precache_state.message().map(|msg| {
+                    div()
+                        .text_xs()
+                        .text_color(if matches!(precache_state, TaskState::Failed(_)) {
+                            cx.theme().danger
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .child(msg.to_string())
+                        .into_any_element()
+                });
+                // One list: preloading fills the cache sized right above it.
+                let artwork_rows = [
+                    this.choice_row(
+                        "Cache size",
+                        None,
+                        [64_u32, 128, 256, 512, 1024]
+                            .into_iter()
+                            .map(|mb| {
+                                (
+                                    SettingsButton::Cache(mb),
+                                    gpui::ElementId::from(("cache-mb", mb as usize)),
+                                    format!("{mb} MB").into(),
+                                    artwork_cache_mb == mb,
+                                )
+                            })
+                            .collect(),
+                        cx,
+                    ),
+                    this.switch_row(
+                        SettingsSwitch::PrecacheArt,
+                        "precache-art",
+                        precache_art,
+                        false,
+                        "Preload all cover art",
+                        None,
+                        cx,
+                    ),
+                    precache_message,
+                ];
+                library_section
+                    .child(setting_list(artwork_rows, cx))
+                    .child(this.note(PRECACHE_NOTE, cx))
+                    .into_any_element()
+            },
         );
-        let add_dir = self.vi_control(
-            SettingsAction::Button(SettingsButton::AddLocalDir),
-            Button::new("add-local-dir")
-                .small()
-                .label("Add")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.add_local_dir(window, cx);
-                })),
-            cx,
-        );
-        local_rows.push(Some(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(div().flex_1().min_w_0().child(dir_input))
-                .child(add_dir)
-                .into_any_element(),
-        ));
-        let library_section = library_section
-            .child(setting_list(local_rows, cx))
-            .child(crate::ui::divider())
-            .child(self.subheading_with_notes("Artwork cache", &[PRECACHE_NOTE], cx));
-        let precache_message = precache_state.message().map(|msg| {
-            div()
-                .text_xs()
-                .text_color(if matches!(precache_state, TaskState::Failed(_)) {
-                    cx.theme().danger
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .child(msg.to_string())
-                .into_any_element()
-        });
-        // One list: preloading fills the cache sized right above it.
-        let artwork_rows = [
-            self.choice_row(
-                "Cache size",
-                None,
-                [64_u32, 128, 256, 512, 1024]
-                    .into_iter()
-                    .map(|mb| {
-                        (
-                            SettingsButton::Cache(mb),
-                            gpui::ElementId::from(("cache-mb", mb as usize)),
-                            format!("{mb} MB").into(),
-                            artwork_cache_mb == mb,
-                        )
-                    })
-                    .collect(),
-                cx,
-            ),
-            self.switch_row(
-                SettingsSwitch::PrecacheArt,
-                "precache-art",
-                precache_art,
-                false,
-                "Preload all cover art",
-                None,
-                cx,
-            ),
-            precache_message,
-        ];
-        let library_section = library_section
-            .child(setting_list(artwork_rows, cx))
-            .child(self.note(PRECACHE_NOTE, cx));
 
         // Connections: every outside service the app's features rely on,
         // grouped by the feature — what a service is *for* is the question a
@@ -4463,580 +4786,627 @@ impl Render for SettingsView {
         // descriptions, bios and scrobbles). Inside each feature the list says
         // how each is reached and whether it is in use, so "what does this app
         // send where" still has one answer.
-        let lb_token = self.lb_input.read(cx).value().to_string();
-        self.maybe_check_forwarding(cx);
-        let offline = {
-            let session = self.session.read(cx);
-            server_offline(&session.status, session.settings.server.is_some())
-        };
-        let connected = offline.is_none();
-        let lb_server = server_scrobble_status(
-            &self.forwarding,
-            |f| f.listenbrainz,
-            offline,
-            scrobble_enabled,
-        );
-        let lastfm_server =
-            server_scrobble_status(&self.forwarding, |f| f.lastfm, offline, scrobble_enabled);
-        let lb_local = ConnectionState::listenbrainz(listenbrainz_enabled, &lb_token);
-        let album_info_cached = self.album_info_cached;
-        let artist_info_cached = self.artist_info_cached;
-        let lyrics_cached = self.lyrics_cached;
-        let live = |on: bool| {
-            if on {
-                cx.theme().success
-            } else {
-                cx.theme().muted_foreground.opacity(0.5)
-            }
-        };
-        // A row the server answers for says so only while it cannot: its
-        // switch covers the rest.
-        let server_note = offline.map(|why| (why, live(false)));
-        let library_on = lyrics_provider.uses_library();
-        let lrclib_on = lyrics_provider.uses_online();
-
-        let album_services = vec![
-            Service {
-                mark: app_icon(icons::BRAND_LASTFM),
-                name: "Last.fm",
-                route: Route::Server,
-                detail: "album notes",
-                status: server_note,
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::ServerAlbumNotes,
-                    "server-album-notes",
-                    album_notes,
-                    false,
-                    cx,
-                )),
-                lit: album_notes && connected,
-                extra: None,
-            },
-            Service {
-                mark: app_icon(icons::BRAND_WIKIPEDIA),
-                name: "Wikipedia",
-                route: Route::Direct,
-                detail: "wikipedia.org · wikidata.org",
-                status: None,
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::AlbumInfoWikipedia,
-                    "album-info-wikipedia",
-                    album_wikipedia,
-                    false,
-                    cx,
-                )),
-                lit: album_wikipedia,
-                extra: None,
-            },
-            Service {
-                mark: app_icon(icons::BRAND_MUSICBRAINZ),
-                name: "MusicBrainz",
-                route: Route::Direct,
-                detail: "musicbrainz.org · links to Discogs, AllMusic, Bandcamp",
-                status: None,
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::AlbumInfoMusicBrainz,
-                    "album-info-musicbrainz",
-                    album_musicbrainz,
-                    false,
-                    cx,
-                )),
-                lit: album_musicbrainz,
-                extra: None,
-            },
-        ];
-        let album_list = self.service_list(album_services, cx);
-        let album_cache = self.cache_row(OnlineCache::AlbumInfo, album_info_cached, cx);
-
-        let lyrics_services = vec![
-            Service {
-                mark: app_icon(icons::LIBRARY),
-                name: "Library",
-                route: Route::Server,
-                detail: "tags and .lrc files · local files read off disk",
-                status: None,
-                // The last source on cannot go off: the panel has no "no
-                // lyrics" setting to fall into.
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::LyricsLibrary,
-                    "lyrics-library",
-                    library_on,
-                    library_on && !lrclib_on,
-                    cx,
-                )),
-                lit: library_on,
-                extra: None,
-            },
-            Service {
-                mark: gpui_component::Icon::new(gpui_component::IconName::BookOpen),
-                name: "LRCLIB",
-                route: Route::Direct,
-                detail: "lrclib.net",
-                status: None,
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::LyricsOnline,
-                    "lyrics-online",
-                    lrclib_on,
-                    lrclib_on && !library_on,
-                    cx,
-                )),
-                lit: lrclib_on,
-                extra: None,
-            },
-        ];
-        let lyrics_list = self.service_list(lyrics_services, cx);
-        let lyrics_first = self.switch_row(
-            SettingsSwitch::LyricsOnlineFirst,
-            "lyrics-online-first",
-            lyrics_provider == LyricsProvider::OnlineFirst,
-            !lyrics_provider.has_fallback(),
-            "Ask LRCLIB first",
-            None,
+        let connections_section = self.build_section_card(
+            10,
+            "Connections",
+            visible_window,
+            vi_section,
+            window,
             cx,
-        );
-        let prefer_synced = self.switch_row(
-            SettingsSwitch::PreferSyncedLyrics,
-            "prefer-synced-lyrics",
-            prefer_synced_lyrics,
-            !lyrics_provider.has_fallback(),
-            "Prefer synced lyrics",
-            None,
-            cx,
-        );
-        let lyrics_order = setting_list([lyrics_first, prefer_synced], cx);
-        let lyrics_cache = self.cache_row(OnlineCache::Lyrics, lyrics_cached, cx);
+            |this, cx| {
+                let lb_token = this.lb_input.read(cx).value().to_string();
+                let offline = {
+                    let session = this.session.read(cx);
+                    server_offline(&session.status, session.settings.server.is_some())
+                };
+                let connected = offline.is_none();
+                let lb_server = server_scrobble_status(
+                    &this.forwarding,
+                    |f| f.listenbrainz,
+                    offline,
+                    scrobble_enabled,
+                );
+                let lastfm_server = server_scrobble_status(
+                    &this.forwarding,
+                    |f| f.lastfm,
+                    offline,
+                    scrobble_enabled,
+                );
+                let lb_local = ConnectionState::listenbrainz(listenbrainz_enabled, &lb_token);
+                let album_info_cached = this.album_info_cached;
+                let artist_info_cached = this.artist_info_cached;
+                let lyrics_cached = this.lyrics_cached;
+                let live = |on: bool| {
+                    if on {
+                        cx.theme().success
+                    } else {
+                        cx.theme().muted_foreground.opacity(0.5)
+                    }
+                };
+                // A row the server answers for says so only while it cannot: its
+                // switch covers the rest.
+                let server_note = offline.map(|why| (why, live(false)));
+                let library_on = lyrics_provider.uses_library();
+                let lrclib_on = lyrics_provider.uses_online();
 
-        let lb_switch = self.vi_toggle(
-            SettingsSwitch::ListenBrainz,
-            "listenbrainz",
-            listenbrainz_enabled,
-            false,
-            cx,
-        );
-        // After the switch, so the vi cursor reaches the token right under
-        // the switch that brought it.
-        let lb_input = listenbrainz_enabled.then(|| {
-            self.vi_control(
-                SettingsAction::LbInput,
-                div().w_full().child(Input::new(&self.lb_input)),
-                cx,
-            )
-        });
-        let scrobble_services = vec![
-            Service {
-                mark: app_icon(icons::BRAND_LASTFM),
-                name: "Last.fm",
-                route: Route::Server,
-                detail: "server tracks",
-                status: Some((lastfm_server.0, live(lastfm_server.1))),
-                switch: None,
-                lit: lastfm_server.1,
-                extra: None,
-            },
-            Service {
-                mark: app_icon(icons::HEADPHONES),
-                name: "ListenBrainz",
-                route: Route::Server,
-                detail: "server tracks",
-                status: Some((lb_server.0, live(lb_server.1))),
-                switch: None,
-                lit: lb_server.1,
-                extra: None,
-            },
-            Service {
-                mark: app_icon(icons::HEADPHONES),
-                name: "ListenBrainz",
-                route: Route::Direct,
-                detail: "local files · api.listenbrainz.org",
-                status: (lb_local == ConnectionState::NeedsToken)
-                    .then(|| (lb_local.label(), lb_local.dot(cx))),
-                switch: Some(lb_switch),
-                lit: lb_local == ConnectionState::On,
-                extra: lb_input,
-            },
-        ];
-        let scrobble_list = self.service_list(scrobble_services, cx);
+                let album_services = vec![
+                    Service {
+                        mark: app_icon(icons::BRAND_LASTFM),
+                        name: "Last.fm",
+                        route: Route::Server,
+                        detail: "album notes",
+                        status: server_note,
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::ServerAlbumNotes,
+                            "server-album-notes",
+                            album_notes,
+                            false,
+                            cx,
+                        )),
+                        lit: album_notes && connected,
+                        extra: None,
+                    },
+                    Service {
+                        mark: app_icon(icons::BRAND_WIKIPEDIA),
+                        name: "Wikipedia",
+                        route: Route::Direct,
+                        detail: "wikipedia.org · wikidata.org",
+                        status: None,
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::AlbumInfoWikipedia,
+                            "album-info-wikipedia",
+                            album_wikipedia,
+                            false,
+                            cx,
+                        )),
+                        lit: album_wikipedia,
+                        extra: None,
+                    },
+                    Service {
+                        mark: app_icon(icons::BRAND_MUSICBRAINZ),
+                        name: "MusicBrainz",
+                        route: Route::Direct,
+                        detail: "musicbrainz.org · links to Discogs, AllMusic, Bandcamp",
+                        status: None,
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::AlbumInfoMusicBrainz,
+                            "album-info-musicbrainz",
+                            album_musicbrainz,
+                            false,
+                            cx,
+                        )),
+                        lit: album_musicbrainz,
+                        extra: None,
+                    },
+                ];
+                let album_list = this.service_list(album_services, cx);
+                let album_cache = this.cache_row(OnlineCache::AlbumInfo, album_info_cached, cx);
 
-        let bio_services = vec![
-            Service {
-                mark: app_icon(icons::BRAND_LASTFM),
-                name: "Last.fm",
-                route: Route::Server,
-                detail: "artist bios",
-                status: server_note,
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::ServerArtistBios,
-                    "server-artist-bios",
-                    artist_bios,
+                let lyrics_services = vec![
+                    Service {
+                        mark: app_icon(icons::LIBRARY),
+                        name: "Library",
+                        route: Route::Server,
+                        detail: "tags and .lrc files · local files read off disk",
+                        status: None,
+                        // The last source on cannot go off: the panel has no "no
+                        // lyrics" setting to fall into.
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::LyricsLibrary,
+                            "lyrics-library",
+                            library_on,
+                            library_on && !lrclib_on,
+                            cx,
+                        )),
+                        lit: library_on,
+                        extra: None,
+                    },
+                    Service {
+                        mark: gpui_component::Icon::new(gpui_component::IconName::BookOpen),
+                        name: "LRCLIB",
+                        route: Route::Direct,
+                        detail: "lrclib.net",
+                        status: None,
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::LyricsOnline,
+                            "lyrics-online",
+                            lrclib_on,
+                            lrclib_on && !library_on,
+                            cx,
+                        )),
+                        lit: lrclib_on,
+                        extra: None,
+                    },
+                ];
+                let lyrics_list = this.service_list(lyrics_services, cx);
+                let lyrics_first = this.switch_row(
+                    SettingsSwitch::LyricsOnlineFirst,
+                    "lyrics-online-first",
+                    lyrics_provider == LyricsProvider::OnlineFirst,
+                    !lyrics_provider.has_fallback(),
+                    "Ask LRCLIB first",
+                    None,
+                    cx,
+                );
+                let prefer_synced = this.switch_row(
+                    SettingsSwitch::PreferSyncedLyrics,
+                    "prefer-synced-lyrics",
+                    prefer_synced_lyrics,
+                    !lyrics_provider.has_fallback(),
+                    "Prefer synced lyrics",
+                    None,
+                    cx,
+                );
+                let lyrics_order = setting_list([lyrics_first, prefer_synced], cx);
+                let lyrics_cache = this.cache_row(OnlineCache::Lyrics, lyrics_cached, cx);
+
+                let lb_switch = this.vi_toggle(
+                    SettingsSwitch::ListenBrainz,
+                    "listenbrainz",
+                    listenbrainz_enabled,
                     false,
                     cx,
-                )),
-                lit: artist_bios && connected,
-                extra: None,
-            },
-            Service {
-                mark: app_icon(icons::BRAND_WIKIPEDIA),
-                name: "Wikipedia",
-                route: Route::Direct,
-                detail: "wikipedia.org · wikidata.org",
-                status: None,
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::ArtistInfoWikipedia,
-                    "artist-info-wikipedia",
-                    artist_wikipedia,
-                    false,
-                    cx,
-                )),
-                lit: artist_wikipedia,
-                extra: None,
-            },
-            Service {
-                mark: app_icon(icons::BRAND_MUSICBRAINZ),
-                name: "MusicBrainz",
-                route: Route::Direct,
-                detail: "musicbrainz.org · links to the official site, Discogs, AllMusic, Bandcamp",
-                status: None,
-                switch: Some(self.vi_toggle(
-                    SettingsSwitch::ArtistInfoMusicBrainz,
-                    "artist-info-musicbrainz",
-                    artist_musicbrainz,
-                    false,
-                    cx,
-                )),
-                lit: artist_musicbrainz,
-                extra: None,
-            },
-        ];
-        let bio_list = self.service_list(bio_services, cx);
-        let artist_cache = self.cache_row(OnlineCache::ArtistInfo, artist_info_cached, cx);
+                );
+                // After the switch, so the vi cursor reaches the token right under
+                // the switch that brought it.
+                let lb_input = listenbrainz_enabled.then(|| {
+                    this.vi_control(
+                        SettingsAction::LbInput,
+                        div().w_full().child(Input::new(&this.lb_input)),
+                        cx,
+                    )
+                });
+                let scrobble_services = vec![
+                    Service {
+                        mark: app_icon(icons::BRAND_LASTFM),
+                        name: "Last.fm",
+                        route: Route::Server,
+                        detail: "server tracks",
+                        status: Some((lastfm_server.0, live(lastfm_server.1))),
+                        switch: None,
+                        lit: lastfm_server.1,
+                        extra: None,
+                    },
+                    Service {
+                        mark: app_icon(icons::HEADPHONES),
+                        name: "ListenBrainz",
+                        route: Route::Server,
+                        detail: "server tracks",
+                        status: Some((lb_server.0, live(lb_server.1))),
+                        switch: None,
+                        lit: lb_server.1,
+                        extra: None,
+                    },
+                    Service {
+                        mark: app_icon(icons::HEADPHONES),
+                        name: "ListenBrainz",
+                        route: Route::Direct,
+                        detail: "local files · api.listenbrainz.org",
+                        status: (lb_local == ConnectionState::NeedsToken)
+                            .then(|| (lb_local.label(), lb_local.dot(cx))),
+                        switch: Some(lb_switch),
+                        lit: lb_local == ConnectionState::On,
+                        extra: lb_input,
+                    },
+                ];
+                let scrobble_list = this.service_list(scrobble_services, cx);
 
-        let lidarr_enabled = self.session.read(cx).settings.lidarr_enabled;
-        let lidarr_connection = crate::state::lidarr::lidarr(cx).read(cx).connection.clone();
-        let lidarr_switch =
-            self.vi_toggle(SettingsSwitch::Lidarr, "lidarr", lidarr_enabled, false, cx);
-        let lidarr_fields = lidarr_enabled.then(|| {
-            let failed = match &lidarr_connection {
-                crate::state::lidarr::Connection::Failed(why) => Some(why.clone()),
-                _ => None,
-            };
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(self.vi_control(
-                    SettingsAction::LidarrUrl,
-                    div().w_full().child(Input::new(&self.lidarr_url_input)),
-                    cx,
-                ))
-                .child(self.vi_control(
-                    SettingsAction::LidarrKey,
-                    div().w_full().child(Input::new(&self.lidarr_key_input)),
-                    cx,
-                ))
-                .children(
-                    failed.map(|why| div().text_xs().text_color(cx.theme().danger).child(why)),
-                )
-                .into_any_element()
-        });
-        let lidarr_status = {
-            use crate::state::lidarr::Connection;
-            match &lidarr_connection {
-                _ if !lidarr_enabled => None,
-                Connection::Off => Some(("Needs URL and key", cx.theme().warning)),
-                Connection::Checking => Some(("Connecting…", cx.theme().warning)),
-                Connection::Online { .. } => Some(("Connected", cx.theme().success)),
-                Connection::Failed(_) => Some(("Unreachable", cx.theme().danger)),
-            }
-        };
-        let lidarr_list = self.service_list(
-            vec![Service {
-                mark: app_icon(icons::DOWNLOAD),
-                name: "Lidarr",
-                route: Route::Direct,
-                detail: "your Lidarr server · missing releases, searches, downloads",
-                status: lidarr_status,
-                switch: Some(lidarr_switch),
-                lit: matches!(
-                    lidarr_connection,
-                    crate::state::lidarr::Connection::Online { .. }
-                ),
-                extra: lidarr_fields,
-            }],
-            cx,
-        );
+                let bio_services = vec![
+                    Service {
+                        mark: app_icon(icons::BRAND_LASTFM),
+                        name: "Last.fm",
+                        route: Route::Server,
+                        detail: "artist bios",
+                        status: server_note,
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::ServerArtistBios,
+                            "server-artist-bios",
+                            artist_bios,
+                            false,
+                            cx,
+                        )),
+                        lit: artist_bios && connected,
+                        extra: None,
+                    },
+                    Service {
+                        mark: app_icon(icons::BRAND_WIKIPEDIA),
+                        name: "Wikipedia",
+                        route: Route::Direct,
+                        detail: "wikipedia.org · wikidata.org",
+                        status: None,
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::ArtistInfoWikipedia,
+                            "artist-info-wikipedia",
+                            artist_wikipedia,
+                            false,
+                            cx,
+                        )),
+                        lit: artist_wikipedia,
+                        extra: None,
+                    },
+                    Service {
+                        mark: app_icon(icons::BRAND_MUSICBRAINZ),
+                        name: "MusicBrainz",
+                        route: Route::Direct,
+                        detail: "musicbrainz.org · links to the official site, Discogs, AllMusic, Bandcamp",
+                        status: None,
+                        switch: Some(this.vi_toggle(
+                            SettingsSwitch::ArtistInfoMusicBrainz,
+                            "artist-info-musicbrainz",
+                            artist_musicbrainz,
+                            false,
+                            cx,
+                        )),
+                        lit: artist_musicbrainz,
+                        extra: None,
+                    },
+                ];
+                let bio_list = this.service_list(bio_services, cx);
+                let artist_cache = this.cache_row(OnlineCache::ArtistInfo, artist_info_cached, cx);
 
-        // Each caption is drawn in place by the scrolling column and moved
-        // behind its heading's info icon by the compact grid, so both read
-        // the same text.
-        const INTRO: &[&str] = &[
-            "What each feature asks outside your library. Services marked \
+                // Each caption is drawn in place by the scrolling column and moved
+                // behind its heading's info icon by the compact grid, so both read
+                // the same text.
+                const INTRO: &[&str] = &[
+                    "What each feature asks outside your library. Services marked \
              with a server are reached by Navidrome; the rest are contacted by \
              Scirè itself, and sent only what their feature says.",
-        ];
-        const ALBUM_NOTES: &[&str] = &[
-            "Wikipedia and MusicBrainz are sent the album and artist name. \
+                ];
+                const ALBUM_NOTES: &[&str] = &[
+                    "Wikipedia and MusicBrainz are sent the album and artist name. \
              Wikipedia is also sent the genre the search page is filtered by.",
-        ];
-        const ARTIST_NOTES: &[&str] = &[
-            "Wikipedia and MusicBrainz are sent the artist's name, and to tell \
+                ];
+                const ARTIST_NOTES: &[&str] = &[
+                    "Wikipedia and MusicBrainz are sent the artist's name, and to tell \
              artists of one name apart, the titles of up to two of their albums.",
-        ];
-        const LYRICS_NOTES: &[&str] = &[
-            "LRCLIB is sent the track's artist, title, album and length, \
+                ];
+                const LYRICS_NOTES: &[&str] = &[
+                    "LRCLIB is sent the track's artist, title, album and length, \
              only while the lyrics panel is open. Prefer synced lyrics lets the \
              second source win when the first has only untimed words.",
-        ];
-        const LIDARR_NOTES: &[&str] = &[
-            "Shows the releases an artist page is missing, searches for them \
-             automatically or interactively, and adds a Lidarr page to the \
-             sidebar with the download queue. Scirè talks to Lidarr itself; \
-             the API key is under Settings → General in Lidarr's interface.",
-        ];
-        const CREDITS_NOTES: &[&str] = &[
-            "Genius is sent the track's title and artist when its details open, \
+                ];
+                const CREDITS_NOTES: &[&str] = &[
+                    "Genius is sent the track's title and artist when its details open, \
              for producers, writers, engineers, samples and the song's \
              description. Needs a free client access token from \
              genius.com/api-clients; without one nothing is sent.",
-        ];
-        const SCROBBLE_NOTES: &[&str] = &[
-            "Server tracks are scrobbled to Navidrome, which forwards them to the \
+                ];
+                const SCROBBLE_NOTES: &[&str] = &[
+                    "Server tracks are scrobbled to Navidrome, which forwards them to the \
              accounts linked under Personal in its own interface.",
-            "Local files never reach the server, so Scirè sends their plays \
+                    "Local files never reach the server, so Scirè sends their plays \
              itself: artist, title, album and length. Needs a free API token \
              from your ListenBrainz profile.",
-        ];
-        // Song credits, kept to two rows: the token field carries the cache
-        // button rather than a cache row of its own — Connections is the
-        // tallest card, and one more row loses the grid on a maximized 1440p
-        // window.
-        let genius_on = self.session.read(cx).settings.genius_credits;
-        let genius_has_token = !self.genius_input.read(cx).value().trim().is_empty();
-        let genius_switch = self.vi_toggle(
-            SettingsSwitch::GeniusCredits,
-            "genius-credits",
-            genius_on,
-            false,
-            cx,
-        );
-        let genius_cached = self.genius_cached;
-        let genius_field = genius_on.then(|| {
-            // The flex sizing goes outside `vi_control`: its frame is a plain
-            // div, and a field inside it shrinks to nothing.
-            let input = div().flex_1().min_w_0().child(self.vi_control(
-                SettingsAction::GeniusToken,
-                div().w_full().child(Input::new(&self.genius_input).small()),
-                cx,
-            ));
-            let clear = self.vi_control(
-                SettingsAction::Button(SettingsButton::ClearCache(OnlineCache::Genius)),
-                Button::new("clear-genius-cache")
-                    .outline()
-                    .small()
-                    .label("Clear cache")
-                    .tooltip(
-                        genius_cached.map_or_else(|| "Counting…".to_string(), cache_entries_label),
-                    )
-                    .disabled(genius_cached == Some(0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_online_cache(OnlineCache::Genius, cx);
-                    })),
-                cx,
-            );
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(input)
-                .child(clear)
-                .into_any_element()
-        });
-        let genius_list = self.service_list(
-            vec![Service {
-                mark: app_icon(icons::BRAND_GENIUS),
-                name: "Genius",
-                route: Route::Direct,
-                detail: if genius_has_token {
-                    "api.genius.com · with your token"
-                } else {
-                    "api.genius.com · paste a token below"
-                },
-                status: (genius_on && !genius_has_token).then(|| ("No token", cx.theme().warning)),
-                switch: Some(genius_switch),
-                lit: genius_on,
-                extra: genius_field,
-            }],
-            cx,
-        );
+                ];
+                // Song credits, kept to two rows: the token field carries the cache
+                // button rather than a cache row of its own — Connections is the
+                // tallest card, and one more row loses the grid on a maximized 1440p
+                // window.
+                let genius_on = this.session.read(cx).settings.genius_credits;
+                let genius_has_token = !this.genius_input.read(cx).value().trim().is_empty();
+                let genius_switch = this.vi_toggle(
+                    SettingsSwitch::GeniusCredits,
+                    "genius-credits",
+                    genius_on,
+                    false,
+                    cx,
+                );
+                let genius_cached = this.genius_cached;
+                let genius_field = genius_on.then(|| {
+                    // The flex sizing goes outside `vi_control`: its frame is a plain
+                    // div, and a field inside it shrinks to nothing.
+                    let input = div().flex_1().min_w_0().child(this.vi_control(
+                        SettingsAction::GeniusToken,
+                        div().w_full().child(Input::new(&this.genius_input).small()),
+                        cx,
+                    ));
+                    let clear = this.vi_control(
+                        SettingsAction::Button(SettingsButton::ClearCache(OnlineCache::Genius)),
+                        Button::new("clear-genius-cache")
+                            .outline()
+                            .small()
+                            .label("Clear cache")
+                            .tooltip(
+                                genius_cached
+                                    .map_or_else(|| "Counting…".to_string(), cache_entries_label),
+                            )
+                            .disabled(genius_cached == Some(0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_online_cache(OnlineCache::Genius, cx);
+                            })),
+                        cx,
+                    );
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(input)
+                        .child(clear)
+                        .into_any_element()
+                });
+                let genius_list = this.service_list(
+                    vec![Service {
+                        mark: app_icon(icons::BRAND_GENIUS),
+                        name: "Genius",
+                        route: Route::Direct,
+                        detail: if genius_has_token {
+                            "api.genius.com · with your token"
+                        } else {
+                            "api.genius.com · paste a token below"
+                        },
+                        status: (genius_on && !genius_has_token)
+                            .then(|| ("No token", cx.theme().warning)),
+                        switch: Some(genius_switch),
+                        lit: genius_on,
+                        extra: genius_field,
+                    }],
+                    cx,
+                );
 
-        let connections_section = self
-            .section_with_notes("Connections", INTRO, cx)
-            .child(self.note(INTRO[0], cx))
-            .child(self.subheading_with_notes("Album descriptions", ALBUM_NOTES, cx))
-            .child(album_list)
-            .child(self.note(ALBUM_NOTES[0], cx))
-            .child(album_cache)
-            .child(crate::ui::divider())
-            .child(self.subheading_with_notes("Lyrics", LYRICS_NOTES, cx))
-            .child(lyrics_list)
-            .child(lyrics_order)
-            .child(self.note(LYRICS_NOTES[0], cx))
-            .child(lyrics_cache)
-            .child(crate::ui::divider())
-            .child(self.subheading_with_notes("Scrobbling", SCROBBLE_NOTES, cx))
-            .child(scrobble_list)
-            .child(self.note(SCROBBLE_NOTES[0], cx))
-            .child(self.note(SCROBBLE_NOTES[1], cx))
-            .child(crate::ui::divider())
-            .child(self.subheading_with_notes("Artist bios", ARTIST_NOTES, cx))
-            .child(bio_list)
-            .child(self.note(ARTIST_NOTES[0], cx))
-            .child(artist_cache)
-            .child(crate::ui::divider())
-            .child(self.subheading_with_notes("Song credits", CREDITS_NOTES, cx))
-            .child(genius_list)
-            .child(self.note(CREDITS_NOTES[0], cx));
+                this.section_with_notes("Connections", INTRO, cx)
+                    .child(this.note(INTRO[0], cx))
+                    .child(this.subheading_with_notes("Album descriptions", ALBUM_NOTES, cx))
+                    .child(album_list)
+                    .child(this.note(ALBUM_NOTES[0], cx))
+                    .child(album_cache)
+                    .child(crate::ui::divider())
+                    .child(this.subheading_with_notes("Lyrics", LYRICS_NOTES, cx))
+                    .child(lyrics_list)
+                    .child(lyrics_order)
+                    .child(this.note(LYRICS_NOTES[0], cx))
+                    .child(lyrics_cache)
+                    .child(crate::ui::divider())
+                    .child(this.subheading_with_notes("Scrobbling", SCROBBLE_NOTES, cx))
+                    .child(scrobble_list)
+                    .child(this.note(SCROBBLE_NOTES[0], cx))
+                    .child(this.note(SCROBBLE_NOTES[1], cx))
+                    .child(crate::ui::divider())
+                    .child(this.subheading_with_notes("Artist bios", ARTIST_NOTES, cx))
+                    .child(bio_list)
+                    .child(this.note(ARTIST_NOTES[0], cx))
+                    .child(artist_cache)
+                    .child(crate::ui::divider())
+                    .child(this.subheading_with_notes("Song credits", CREDITS_NOTES, cx))
+                    .child(genius_list)
+                    .child(this.note(CREDITS_NOTES[0], cx))
+                    .into_any_element()
+            },
+        );
 
         // Lidarr: its own card rather than a fifth group under Connections. It
         // is a server of yours with its own address and key, not a feature's
         // lookup — and in the grid a Connections card that tall was a column
         // on its own the height of the window, which pushed 1440p windows onto
         // the scrolling page.
-        let downloads_section = self
-            .section_with_notes("Downloads", LIDARR_NOTES, cx)
-            .child(lidarr_list)
-            .child(self.note(LIDARR_NOTES[0], cx));
+        let downloads_section = self.build_section_card(
+            11,
+            "Downloads",
+            visible_window,
+            vi_section,
+            window,
+            cx,
+            |this, cx| {
+                const LIDARR_NOTES: &[&str] = &[
+                    "Shows the releases an artist page is missing, searches for them \
+             automatically or interactively, and adds a Lidarr page to the \
+             sidebar with the download queue. Scirè talks to Lidarr itself; \
+             the API key is under Settings → General in Lidarr's interface.",
+                ];
+                let lidarr_enabled = this.session.read(cx).settings.lidarr_enabled;
+                let lidarr_connection =
+                    crate::state::lidarr::lidarr(cx).read(cx).connection.clone();
+                let lidarr_switch =
+                    this.vi_toggle(SettingsSwitch::Lidarr, "lidarr", lidarr_enabled, false, cx);
+                let lidarr_fields =
+                    lidarr_enabled.then(|| {
+                        let failed = match &lidarr_connection {
+                            crate::state::lidarr::Connection::Failed(why) => Some(why.clone()),
+                            _ => None,
+                        };
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(this.vi_control(
+                                SettingsAction::LidarrUrl,
+                                div().w_full().child(Input::new(&this.lidarr_url_input)),
+                                cx,
+                            ))
+                            .child(this.vi_control(
+                                SettingsAction::LidarrKey,
+                                div().w_full().child(Input::new(&this.lidarr_key_input)),
+                                cx,
+                            ))
+                            .children(failed.map(|why| {
+                                div().text_xs().text_color(cx.theme().danger).child(why)
+                            }))
+                            .into_any_element()
+                    });
+                let lidarr_status = {
+                    use crate::state::lidarr::Connection;
+                    match &lidarr_connection {
+                        _ if !lidarr_enabled => None,
+                        Connection::Off => Some(("Needs URL and key", cx.theme().warning)),
+                        Connection::Checking => Some(("Connecting…", cx.theme().warning)),
+                        Connection::Online { .. } => Some(("Connected", cx.theme().success)),
+                        Connection::Failed(_) => Some(("Unreachable", cx.theme().danger)),
+                    }
+                };
+                let lidarr_list = this.service_list(
+                    vec![Service {
+                        mark: app_icon(icons::DOWNLOAD),
+                        name: "Lidarr",
+                        route: Route::Direct,
+                        detail: "your Lidarr server · missing releases, searches, downloads",
+                        status: lidarr_status,
+                        switch: Some(lidarr_switch),
+                        lit: matches!(
+                            lidarr_connection,
+                            crate::state::lidarr::Connection::Online { .. }
+                        ),
+                        extra: lidarr_fields,
+                    }],
+                    cx,
+                );
+                this.section_with_notes("Downloads", LIDARR_NOTES, cx)
+                    .child(lidarr_list)
+                    .child(this.note(LIDARR_NOTES[0], cx))
+                    .into_any_element()
+            },
+        );
 
         // Account (only when connected).
         let account_section = account.map(|(url, user)| {
-            let sign_out = self.vi_control(
-                SettingsAction::Button(SettingsButton::SignOut),
-                Button::new("sign-out")
-                    .outline()
-                    .small()
-                    .danger()
-                    .label("Sign out")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sign_out(cx);
-                    })),
+            self.build_section_card(
+                12,
+                "Account",
+                visible_window,
+                vi_section,
+                window,
                 cx,
-            );
-            let row = h_flex()
-                .w_full()
-                .gap_3()
-                .justify_between()
-                .items_center()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .min_w_0()
-                        .child(div().text_sm().child(user))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .truncate()
-                                .child(url),
-                        ),
-                )
-                .child(sign_out)
-                .into_any_element();
-            self.section("Account", cx)
-                .child(setting_list([Some(row)], cx))
-                .into_any_element()
-        });
-
-        // About: which build this is. Last, under Account.
-        let copied = self.version_copied;
-        let about_section = self
-            .section("About", cx)
-            .child(setting_list(
-                [Some(
-                    h_flex()
+                |this, cx| {
+                    let sign_out = this.vi_control(
+                        SettingsAction::Button(SettingsButton::SignOut),
+                        Button::new("sign-out")
+                            .outline()
+                            .small()
+                            .danger()
+                            .label("Sign out")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sign_out(cx);
+                            })),
+                        cx,
+                    );
+                    let row = h_flex()
                         .w_full()
+                        .gap_3()
                         .justify_between()
                         .items_center()
-                        .gap_3()
                         .child(
                             v_flex()
                                 .gap_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .child(format!("Scirè {}", env!("CARGO_PKG_VERSION"))),
-                                )
+                                .child(div().text_sm().child(user))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .truncate()
-                                        .child(format!(
-                                            "{} · {} · {} License",
-                                            std::env::consts::OS,
-                                            std::env::consts::ARCH,
-                                            env!("CARGO_PKG_LICENSE"),
-                                        )),
+                                        .child(url),
                                 ),
                         )
-                        .child(
-                            self.vi_control(
-                                SettingsAction::Button(SettingsButton::CopyVersion),
-                                Button::new("copy-version")
-                                    .outline()
-                                    .small()
-                                    .label(if copied { "Copied" } else { "Copy" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_version(cx);
-                                    })),
-                                cx,
-                            ),
-                        )
-                        .into_any_element(),
-                )],
+                        .child(sign_out)
+                        .into_any_element();
+                    this.section("Account", cx)
+                        .child(setting_list([Some(row)], cx))
+                        .into_any_element()
+                },
+            )
+        });
+
+        // About: which build this is. Last, under Account.
+        let copied = self.version_copied;
+        let about_index = if signed_in { 13 } else { 12 };
+        let about_section =
+            self.build_section_card(
+                about_index,
+                "About",
+                visible_window,
+                vi_section,
+                window,
                 cx,
-            ))
-            .child(self.note(
-                "A desktop music client for Navidrome and the music on \
-                         your disk. Built with GPUI and gpui-component.",
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .children(AboutLink::ALL.map(|link| {
-                        self.vi_control(
-                            SettingsAction::Button(SettingsButton::OpenLink(link)),
-                            Button::new(link.id())
-                                .outline()
-                                .small()
-                                .icon(link.icon())
-                                .label(link.label())
-                                .tooltip(link.url())
-                                .on_click(move |_, _, cx| cx.open_url(&link.url())),
+                |this, cx| {
+                    this.section("About", cx)
+                        .child(setting_list(
+                            [Some(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .min_w_0()
+                                            .child(div().text_sm().child(format!(
+                                                "Scirè {}",
+                                                env!("CARGO_PKG_VERSION")
+                                            )))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "{} · {} · {} License",
+                                                        std::env::consts::OS,
+                                                        std::env::consts::ARCH,
+                                                        env!("CARGO_PKG_LICENSE"),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        this.vi_control(
+                                            SettingsAction::Button(SettingsButton::CopyVersion),
+                                            Button::new("copy-version")
+                                                .outline()
+                                                .small()
+                                                .label(if copied { "Copied" } else { "Copy" })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.copy_version(cx);
+                                                })),
+                                            cx,
+                                        ),
+                                    )
+                                    .into_any_element(),
+                            )],
                             cx,
+                        ))
+                        .child(this.note(
+                            "A desktop music client for Navidrome and the music on \
+                         your disk. Built with GPUI and gpui-component.",
+                            cx,
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .children(AboutLink::ALL.map(|link| {
+                                    this.vi_control(
+                                        SettingsAction::Button(SettingsButton::OpenLink(link)),
+                                        Button::new(link.id())
+                                            .outline()
+                                            .small()
+                                            .icon(link.icon())
+                                            .label(link.label())
+                                            .tooltip(link.url())
+                                            .on_click(move |_, _, cx| cx.open_url(&link.url())),
+                                        cx,
+                                    )
+                                })),
                         )
-                    })),
+                        .into_any_element()
+                },
             );
 
         // The sections in document order, which is what both layouts and the
         // compact plan index by. `Option` so a column can take its own out
         // without cloning an element.
         let mut cards: Vec<Option<gpui::AnyElement>> = vec![
-            Some(window_section.into_any_element()),
-            Some(appearance_section.into_any_element()),
-            Some(album_pages_section.into_any_element()),
-            Some(fullscreen_section.into_any_element()),
-            Some(player_bar_section.into_any_element()),
-            Some(audio_section.into_any_element()),
-            Some(playback_section.into_any_element()),
-            Some(browsing_section.into_any_element()),
-            Some(streaming_section.into_any_element()),
-            Some(library_section.into_any_element()),
-            Some(connections_section.into_any_element()),
-            Some(downloads_section.into_any_element()),
+            Some(window_section),
+            Some(appearance_section),
+            Some(album_pages_section),
+            Some(fullscreen_section),
+            Some(player_bar_section),
+            Some(audio_section),
+            Some(playback_section),
+            Some(browsing_section),
+            Some(streaming_section),
+            Some(library_section),
+            Some(connections_section),
+            Some(downloads_section),
         ];
         cards.extend(account_section.map(Some));
-        cards.push(Some(about_section.into_any_element()));
+        cards.push(Some(about_section));
 
         // Quick-nav pills, built from the sections that were actually
         // registered above — the filled one is whatever the page is scrolled
@@ -5108,8 +5478,9 @@ impl Render for SettingsView {
                     // what recomputes it: gpui scrolls the element without
                     // re-rendering the view.
                     .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                        this.scroll_anim = None;
-                        cx.notify();
+                        if this.scroll_anim.take().is_some() {
+                            cx.notify();
+                        }
                     }))
                     .px_4()
                     .gap_4()
@@ -5164,7 +5535,14 @@ impl Render for SettingsView {
                     }),
             );
 
-        self.vi_count = self.vi_actions.len();
+        if !can_virtualize {
+            self.vi_count = self.vi_actions.len();
+            if !compact && measured > 0. {
+                self.heights_dirty = false;
+                self.heights_pending_capture = true;
+            }
+        }
+        self.virtualizing = false;
         result
     }
 }
@@ -5679,5 +6057,21 @@ mod tests {
         let tops = tops();
         let landed = -(300. - SECTION_SCROLL_LEAD);
         assert_eq!(section_for_scroll(&tops, VIEWPORT_TOP, landed, 1800.), 1);
+    }
+
+    #[test]
+    fn section_in_viewport_respects_overdraw_margin() {
+        // Viewport [500, 1100] with 240px overdraw => [260, 1340].
+        assert!(section_in_viewport(600., 200., 500., 600.));
+        // Just inside the top overdraw margin (bottom = 260).
+        assert!(section_in_viewport(60., 200., 500., 600.));
+        // Clearly above the top overdraw margin (bottom = 259).
+        assert!(!section_in_viewport(59., 200., 500., 600.));
+        // Just inside the bottom overdraw margin (top = 1340).
+        assert!(section_in_viewport(1340., 200., 500., 600.));
+        // Clearly below the bottom overdraw margin (top = 1341).
+        assert!(!section_in_viewport(1341., 200., 500., 600.));
+        // At scroll top 0, vis_top clamps at 0.
+        assert!(section_in_viewport(0., 100., 0., 600.));
     }
 }

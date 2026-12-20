@@ -1176,17 +1176,26 @@ impl AlbumsView {
         let glow = settings.selection_glow_vi;
         let accent = if settings.selection_glow_album_color {
             art.as_ref().and_then(|p| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p)
+                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p, cx)
             })
         } else {
             None
         };
         let open_view = entity.clone();
         let play_view = entity.clone();
-        let play = Button::new(("tile-play", index))
-            .primary()
-            .xsmall()
-            .icon(app_icon(icons::PLAY))
+        let play = div()
+            .id(("tile-play", index))
+            .size_5()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().primary)
+            .text_color(cx.theme().primary_foreground)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(cx.theme().primary_hover))
+            .active(|s| s.bg(cx.theme().primary_active))
+            .child(app_icon(icons::PLAY).xsmall())
             .on_click(move |_, _, cx: &mut App| {
                 play_view.update(cx, |this, cx| {
                     this.queue_album(play_id.clone(), QueueMode::Play, cx);
@@ -1410,17 +1419,26 @@ impl AlbumsView {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let view = entity.clone();
         let menu_id = album.id.clone();
-        let menu_artists = crate::ui::artist_links(
-            &album.artists,
-            album.artist.as_deref(),
-            album.artist_id.as_deref(),
-        );
+        let tab = self.active_tab;
         // Shared, not rebuilt per card: the "Save to playlist" submenu needs the
         // whole list, and cloning every name into every visible card on every
         // frame is a resize's worth of allocations for a menu that is usually
         // closed.
         let menu_pl_list = self.menu_playlists.clone();
         move |menu, window, cx| {
+            let menu_artists = view
+                .read(cx)
+                .tabs
+                .get(&tab)
+                .and_then(|t| t.albums.iter().find(|a| a.id == menu_id))
+                .map(|album| {
+                    crate::ui::artist_links(
+                        &album.artists,
+                        album.artist.as_deref(),
+                        album.artist_id.as_deref(),
+                    )
+                })
+                .unwrap_or_default();
             let act = |mode: QueueMode| {
                 let view = view.clone();
                 let id = menu_id.clone();
@@ -1537,6 +1555,9 @@ impl AlbumsView {
     /// artist. Once the download card goes, `RootView::settle_lidarr_arrivals`
     /// has filed this cover as the album's own.
     fn stand_in_art(&self, album: &Album) -> Option<PathBuf> {
+        if self.incoming.is_empty() {
+            return None;
+        }
         use crate::services::lidarr::fold;
         let title = fold(&album.name);
         let credit = fold(album.artist.as_deref().unwrap_or_default());
@@ -1597,6 +1618,7 @@ impl AlbumsView {
                     &mut self.glow_accents.borrow_mut(),
                     &format!("lidarr-{album_id}"),
                     path,
+                    cx,
                 )
             })
             .unwrap_or(cx.theme().primary);
@@ -1843,7 +1865,7 @@ impl AlbumsView {
         let hover_glow = self.session.read(cx).settings.selection_glow_hover;
         let accent = if self.session.read(cx).settings.selection_glow_album_color {
             art.as_ref().and_then(|p| {
-                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p)
+                crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), &album.id, p, cx)
             })
         } else {
             None
@@ -1901,9 +1923,19 @@ impl AlbumsView {
                             .opacity(0.)
                             .group_hover("acard", |s| s.opacity(1.))
                             .child(
-                                Button::new(("card-play", index))
-                                    .primary()
-                                    .icon(app_icon(icons::PLAY))
+                                div()
+                                    .id(("card-play", index))
+                                    .size_8()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().primary)
+                                    .text_color(cx.theme().primary_foreground)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().primary_hover))
+                                    .active(|s| s.bg(cx.theme().primary_active))
+                                    .child(app_icon(icons::PLAY).small())
                                     .on_click(move |_, _, cx: &mut App| {
                                         play_view.update(cx, |this, cx| {
                                             this.queue_album(play_id.clone(), QueueMode::Play, cx);

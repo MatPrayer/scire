@@ -2198,7 +2198,7 @@ impl AdvancedSearchView {
             return None;
         }
         let key = row.cover.as_ref().map(|(_, k)| k.as_str())?;
-        crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), key, art?)
+        crate::ui::album_glow_accent(&mut self.glow_accents.borrow_mut(), key, art?, cx)
     }
 
     fn row_art(&self, row: &Row) -> Option<PathBuf> {

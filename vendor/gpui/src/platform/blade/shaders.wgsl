@@ -936,6 +936,13 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     shadow.bounds.origin -= vec2<f32>(margin);
     shadow.bounds.size += 2.0 * vec2<f32>(margin);
 
+    let mask_min = shadow.content_mask.origin;
+    let mask_max = shadow.content_mask.origin + shadow.content_mask.size;
+    let quad_min = max(shadow.bounds.origin, mask_min);
+    let quad_max = min(shadow.bounds.origin + shadow.bounds.size, mask_max);
+    shadow.bounds.origin = quad_min;
+    shadow.bounds.size = max(quad_max - quad_min, vec2<f32>(0.0));
+
     var out = ShadowVarying();
     out.position = to_device_position(unit_vertex, shadow.bounds);
     out.color = hsla_to_rgba(shadow.color);
@@ -957,6 +964,12 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     let center_to_point = input.position.xy - center;
 
     let corner_radius = pick_corner_radius(center_to_point, shadow.corner_radii);
+
+    let inner_margin = corner_radius + 3.0 * shadow.blur_radius;
+    if (abs(center_to_point.x) < half_size.x - inner_margin &&
+        abs(center_to_point.y) < half_size.y - inner_margin) {
+        return blend_color(input.color, 1.0);
+    }
 
     // The signal is only non-zero in a limited range, so don't waste samples
     let low = center_to_point.y - half_size.y;

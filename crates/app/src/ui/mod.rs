@@ -1244,6 +1244,7 @@ const MARQUEE_TAIL: f32 = 16.;
 /// The width has to be passed in: the text is measured against it here, before
 /// layout, so there is nothing to ask. `id` must be unique per call site —
 /// `with_animation` keys its state on the element-id path.
+#[allow(clippy::too_many_arguments)]
 pub fn scrolling_line(
     id: &'static str,
     text: SharedString,
@@ -1251,6 +1252,7 @@ pub fn scrolling_line(
     font_size: gpui::Pixels,
     weight: gpui::FontWeight,
     color: Option<Hsla>,
+    reduced_motion: bool,
     window: &mut Window,
 ) -> gpui::AnyElement {
     use gpui::{Animation, AnimationExt as _, TextRun};
@@ -1262,6 +1264,21 @@ pub fn scrolling_line(
     } else {
         text
     };
+    let styled = move |el: gpui::Div| {
+        el.text_size(font_size)
+            .font_weight(weight)
+            .map(|el| match color {
+                Some(c) => el.text_color(c),
+                None => el,
+            })
+    };
+    if reduced_motion {
+        return styled(div())
+            .w(width)
+            .truncate()
+            .child(text)
+            .into_any_element();
+    }
     let style = window.text_style();
     let mut font = style.font();
     font.weight = weight;
@@ -1277,15 +1294,6 @@ pub fn scrolling_line(
         .text_system()
         .shape_line(text.clone(), font_size, &[run], None)
         .width;
-
-    let styled = move |el: gpui::Div| {
-        el.text_size(font_size)
-            .font_weight(weight)
-            .map(|el| match color {
-                Some(c) => el.text_color(c),
-                None => el,
-            })
-    };
 
     if text_width <= width {
         // Truncate anyway: the measurement is of the whole string, so anything
@@ -1612,8 +1620,8 @@ pub fn seek_hover_wrap(
         .into_any_element()
 }
 
-/// Continuous filled waveform seek bar: a symmetric amplitude envelope built
-/// as a single polygon per region (played / remaining) painted on a canvas.
+/// Waveform seek bar painted as batched vertical envelope quads on a canvas.
+/// Avoids per-frame Lyon path tessellation and intermediate path render passes.
 /// Click seeks the player to the fraction under the cursor. With `drag`, a
 /// press instead grabs the played edge: it follows the pointer (anywhere in
 /// the window) and the one seek happens on release — a remote seek can take
@@ -1663,44 +1671,6 @@ pub fn waveform_seek_bar(
         });
     };
     let seek_on_release = seek.clone();
-
-    // Build the envelope polygon for buckets [from, to): across the top edge,
-    // then back along the mirrored bottom edge.
-    fn envelope(
-        peaks: &[f32],
-        from: usize,
-        to: usize,
-        bounds: gpui::Bounds<gpui::Pixels>,
-    ) -> Option<gpui::Path<gpui::Pixels>> {
-        use gpui::px;
-        if to <= from {
-            return None;
-        }
-        let n = peaks.len().max(1) as f32;
-        let w = f32::from(bounds.size.width);
-        let h = f32::from(bounds.size.height);
-        let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-        let cy = y0 + h / 2.;
-        let x_at = |i: usize| x0 + w * i as f32 / n;
-        let half = |p: f32| (p * h / 2.).max(0.75);
-
-        let mut pb = gpui::PathBuilder::fill();
-        pb.move_to(gpui::point(px(x_at(from)), px(cy - half(peaks[from]))));
-        let buckets = || peaks.iter().enumerate().take(to).skip(from);
-        for (i, &peak) in buckets() {
-            // Two points per bucket keep the envelope step-accurate without
-            // lyon having to interpolate long diagonals.
-            let y = cy - half(peak);
-            pb.line_to(gpui::point(px(x_at(i)), px(y)));
-            pb.line_to(gpui::point(px(x_at(i + 1)), px(y)));
-        }
-        for (i, &peak) in buckets().rev() {
-            let y = cy + half(peak);
-            pb.line_to(gpui::point(px(x_at(i + 1)), px(y)));
-            pb.line_to(gpui::point(px(x_at(i)), px(y)));
-        }
-        pb.build().ok()
-    }
 
     div()
         .flex_1()
@@ -1774,16 +1744,32 @@ pub fn waveform_seek_bar(
                         });
                     }
                     let n = peaks.len();
-                    if n == 0 {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if n == 0 || w <= 0. || h <= 0. {
                         return;
                     }
-                    let fraction = held.unwrap_or(fraction);
-                    let split = ((fraction.clamp(0., 1.) * n as f32).round() as usize).min(n);
-                    if let Some(path) = envelope(&peaks, split, n, bounds) {
-                        window.paint_path(path, rest_color);
-                    }
-                    if let Some(path) = envelope(&peaks, 0, split, bounds) {
-                        window.paint_path(path, played_color);
+                    let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                    let cy = y0 + h / 2.;
+                    let bars = n.min((w / 2.).ceil().max(1.) as usize);
+                    let fraction = held.unwrap_or(fraction).clamp(0., 1.);
+                    let split = (fraction * bars as f32).round() as usize;
+                    for b in 0..bars {
+                        let start = b * n / bars;
+                        let end = ((b + 1) * n / bars).max(start + 1).min(n);
+                        let peak = peaks[start..end].iter().copied().fold(0.0f32, f32::max);
+                        let half = (peak * h / 2.).max(0.75);
+                        let bx0 = x0 + w * b as f32 / bars as f32;
+                        let bx1 = x0 + w * (b + 1) as f32 / bars as f32;
+                        let bw = (bx1 - bx0).max(1.0);
+                        let color = if b < split { played_color } else { rest_color };
+                        window.paint_quad(gpui::fill(
+                            gpui::Bounds {
+                                origin: gpui::point(px(bx0), px(cy - half)),
+                                size: gpui::size(px(bw), px(half * 2.)),
+                            },
+                            color,
+                        ));
                     }
                 },
             )
@@ -2546,21 +2532,53 @@ pub fn hover_glow_style(s: StyleRefinement, color: Option<Hsla>, cx: &App) -> St
 
 /// Lazily decodes and caches a per-item accent colour from cover-art bytes
 /// already on disk, for `Settings::selection_glow_album_color` in card grids
-/// (`albums.rs`, `local_music.rs`, `artists.rs`, `recent.rs`): the art is
-/// already cached by the time a card renders, so this costs nothing but a
-/// decode, and only on the first render of a given key.
+/// (`albums.rs`, `local_music.rs`, `artists.rs`, `recent.rs`). Decodes run on
+/// the background executor and failures are cached as `None` so `render_card`
+/// never blocks the UI thread or retries undecodable files.
 pub fn album_glow_accent(
     cache: &mut std::collections::HashMap<String, Hsla>,
     key: &str,
     path: &std::path::Path,
+    cx: &App,
 ) -> Option<Hsla> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+
+    static DECODED: OnceLock<Mutex<HashMap<PathBuf, Option<Hsla>>>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
     if let Some(c) = cache.get(key) {
         return Some(*c);
     }
-    let bytes = std::fs::read(path).ok()?;
-    let accent = accent_from_cover_bytes(&bytes)?;
-    cache.insert(key.to_string(), accent);
-    Some(accent)
+    let decoded = DECODED.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = decoded.lock().unwrap().get(path).copied() {
+        if let Some(c) = entry {
+            cache.insert(key.to_string(), c);
+        }
+        return entry;
+    }
+    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    let path_buf = path.to_path_buf();
+    if in_flight.lock().unwrap().insert(path_buf.clone()) {
+        cx.background_executor()
+            .spawn(async move {
+                let accent = std::fs::read(&path_buf)
+                    .ok()
+                    .and_then(|bytes| accent_from_cover_bytes(&bytes));
+                DECODED
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .unwrap()
+                    .insert(path_buf.clone(), accent);
+                IN_FLIGHT
+                    .get_or_init(|| Mutex::new(HashSet::new()))
+                    .lock()
+                    .unwrap()
+                    .remove(&path_buf);
+            })
+            .detach();
+    }
+    None
 }
 
 /// Scroll the vi-focused element into view, from `render`.
