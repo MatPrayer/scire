@@ -47,7 +47,7 @@ impl BladeAtlas {
             gpu: Arc::clone(gpu),
             upload_belt: BufferBelt::new(BufferBeltDescriptor {
                 memory: gpu::Memory::Upload,
-                min_chunk_size: 0x10000,
+                min_chunk_size: 0x400000,
                 alignment: 64, // Vulkan `optimalBufferCopyOffsetAlignment` on Intel XE
             }),
             storage: BladeAtlasStorage::default(),
@@ -154,8 +154,8 @@ impl BladeAtlasState {
             height: DevicePixels(1024),
         };
         const DEFAULT_POLY_ATLAS_SIZE: Size<DevicePixels> = Size {
-            width: DevicePixels(2048),
-            height: DevicePixels(2048),
+            width: DevicePixels(4096),
+            height: DevicePixels(4096),
         };
 
         let default_size = match kind {

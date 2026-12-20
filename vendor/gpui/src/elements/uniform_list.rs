@@ -72,6 +72,7 @@ pub struct UniformList {
 pub struct UniformListFrameState {
     items: SmallVec<[AnyElement; 32]>,
     decorations: SmallVec<[AnyElement; 2]>,
+    measured_item_size: Option<Size<Pixels>>,
 }
 
 /// A handle for controlling the scroll position of a uniform list.
@@ -259,7 +260,11 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = self.measure_item(None, window, cx);
+        let measured_item_size = if matches!(self.sizing_behavior, ListSizingBehavior::Infer) {
+            Some(self.measure_item(None, window, cx))
+        } else {
+            None
+        };
         let layout_id = self.interactivity.request_layout(
             global_id,
             inspector_id,
@@ -267,6 +272,7 @@ impl Element for UniformList {
             cx,
             |style, window, cx| match self.sizing_behavior {
                 ListSizingBehavior::Infer => {
+                    let item_size = measured_item_size.unwrap();
                     window.with_text_style(style.text_style().cloned(), |window| {
                         window.request_measured_layout(
                             style,
@@ -303,6 +309,7 @@ impl Element for UniformList {
             UniformListFrameState {
                 items: SmallVec::new(),
                 decorations: SmallVec::new(),
+                measured_item_size,
             },
         )
     }
@@ -335,7 +342,9 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let longest_item_size = self.measure_item(None, window, cx);
+        let longest_item_size = frame_state
+            .measured_item_size
+            .unwrap_or_else(|| self.measure_item(None, window, cx));
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
